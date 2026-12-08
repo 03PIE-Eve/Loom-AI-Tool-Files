@@ -163,11 +163,67 @@ void test()
     write(base + "/entry", "new identity");
     rejected([&] { read(root, "entry", {}, active); }, ErrorCode::ConfigConflict);
 }
+
+void searchTest()
+{
+    QTemporaryDir temp;
+    CHECK(temp.isValid());
+    const auto base = temp.filePath("root");
+    const auto outside = temp.filePath("outside");
+    CHECK(QDir().mkpath(base + "/项目") && QDir().mkdir(outside));
+    const QString file = QStringLiteral("项目/记录.md");
+    write(base + '/' + file, QByteArray::fromHex("efbbbf") +
+        QStringLiteral("标题\r\nAlpha 💡\r\n首字 alpha\n").toUtf8());
+    write(base + "/other.txt", "parent ALPHA");
+    write(base + "/binary", QByteArray("ALPHA\0bytes", 11));
+    write(outside + "/outside.txt", "ALPHA private");
+    const auto target = outside + "/outside.txt";
+    const auto alias = base + "/hardlink.txt";
+    CHECK(CreateHardLinkW(reinterpret_cast<LPCWSTR>(alias.utf16()), reinterpret_cast<LPCWSTR>(target.utf16()), nullptr));
+    const auto redirect = base + "/redirect";
+    junction(redirect, outside);
+
+    const auto root = identify(base, active);
+    const auto found = search(root, {}, "alpha", active);
+    CHECK(found.matches.size() == 3 && !found.truncated && found.skippedFiles == 2);
+    const auto narrow = search(root, "项目", "AlPhA", active);
+    CHECK(narrow.matches.size() == 2 && !narrow.truncated);
+    CHECK(narrow.matches[0].line == 2 && narrow.matches[0].relativeFile == file &&
+          narrow.matches[0].excerpt == QStringLiteral("Alpha 💡"));
+    CHECK(narrow.matches[1].line == 3 && narrow.matches[1].excerpt == QStringLiteral("首字 alpha"));
+    CHECK(read(root, file, narrow.matches[0].sha256, active).sha256 == narrow.matches[1].sha256);
+    write(base + '/' + file, "a different edit");
+    rejected([&] { read(root, file, narrow.matches[0].sha256, active); }, ErrorCode::ConfigConflict);
+    rejected([&] { search(root, "redirect", "alpha", active); });
+    CHECK(RemoveDirectoryW(reinterpret_cast<LPCWSTR>(redirect.utf16())));
+    rejected([&] { search(root, "项目", "alpha\nbeta", active); }, ErrorCode::InvalidArgument);
+    rejected([&] { search(root, "../outside", "alpha", active); }, ErrorCode::InvalidArgument);
+    rejected([&] { search(root, {}, "alpha", [] { return true; }); }, ErrorCode::OperationCancelled);
+    write(base + '/' + file, QByteArray("ALPHA\n").repeated(100));
+    auto capped = search(root, "项目", "alpha", active);
+    CHECK(capped.matches.size() == 100 && !capped.truncated);
+    write(base + '/' + file, QByteArray("ALPHA\n").repeated(101));
+    capped = search(root, "项目", "alpha", active);
+    CHECK(capped.matches.size() == 100 && capped.truncated);
+    auto wide = base + "/wide";
+    CHECK(QDir().mkdir(wide));
+    for (int i = 0; i < 520; ++i) write(wide + '/' + QString::number(i).rightJustified(4, '0'), {});
+    write(wide + "/zz.txt", "Beyond the one-directory listing limit");
+    const auto later = search(root, "wide", "listing limit", active);
+    CHECK(later.matches.size() == 1 && later.matches.front().relativeFile == "wide/zz.txt" && !later.truncated);
+    const auto budget = base + "/budget";
+    CHECK(QDir().mkdir(budget));
+    const QByteArray chunk(4 * 1024 * 1024, 'x');
+    for (int i = 0; i < 9; ++i) write(budget + '/' + QString::number(i), chunk);
+    CHECK(search(root, "budget", "text absent", active).truncated);
+    CHECK(QDir().rename(base, base + "-old") && QDir().mkdir(base));
+    rejected([&] { search(root, {}, "alpha", active); }, ErrorCode::ConfigConflict);
+}
 }
 
 int main()
 {
-    try { test(); }
+    try { test(); searchTest(); }
     catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
     catch (const plugin_runtime::ErrorInfo& e) { std::cerr << e.message << '\n'; return 1; }
     return 0;

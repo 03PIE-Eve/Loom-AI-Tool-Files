@@ -1,5 +1,6 @@
 ﻿#include "service.hpp"
 #include <loom_ai/workspace_files.hpp>
+#include <loom_ai/workspace_search.hpp>
 #include <plugin_runtime/kernel.hpp>
 #include <plugin_runtime/qt/scheduler.hpp>
 #include <QCoreApplication>
@@ -127,6 +128,14 @@ void scenario()
     check(resultOf(instance.whenActiveAfter())->hasValue(), "files plugin did not activate");
     const auto binding = findFiles(kernel);
     const auto root = exercise(binding, folder.path(), bytes);
+    const auto search = kernel.services().find<WorkspaceSearchPort>({workspaceSearchKey}).value();
+    const auto results = std::make_shared<WorkspaceMatches>();
+    check(resultOf(search.invoke([&](auto& port) {
+        return port.search(root, {}, QStringLiteral("资料"), {}, results);
+    }))->hasValue(), "search did not settle");
+    check(results->matches.size() == 1 && results->matches.front().relativeFile == "notes.md" &&
+          results->matches.front().line == 1 && results->matches.front().excerpt == QString::fromUtf8(bytes).trimmed(),
+          "search did not return the verified first line");
     auto out = std::make_shared<WorkspaceText>();
     const auto read = [&] { return binding.invoke([&](auto& port) { return port.readText(root, "notes.md", {}, {}, out); }); };
     {
@@ -134,14 +143,13 @@ void scenario()
         auto first = read();
         gate.awaitReader();
         pr::CancellationSource cancel;
-        auto pending = std::make_shared<WorkspaceListing>();
-        auto queued = binding.invoke([&](auto& port) { return port.list(root, {}, cancel.token(), pending); });
+        const auto queued = search.invoke([&](auto& port) { return port.search(root, {}, "notes", cancel.token(), results); });
         check(!queued.isReady() && !first.isReady(), "queued request was not admitted behind the active read");
         cancel.requestCancel();
         gate.release();
         check(resultOf(first)->hasValue() && out->utf8 == bytes, "queued cancellation affected the active read");
         const auto rejected = resultOf(queued);
-        check(!rejected->hasValue() && rejected->error().code == pr::ErrorCode::OperationCancelled && pending->entries.isEmpty(),
+        check(!rejected->hasValue() && rejected->error().code == pr::ErrorCode::OperationCancelled && results->matches.size() == 1,
               "cancelled queued request published output");
     }
     {

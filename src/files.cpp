@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <memory>
+#include <optional>
 #include <utility>
 #include <vector>
 #ifndef NOMINMAX
@@ -18,6 +20,10 @@ namespace pr = plugin_runtime;
 using pr::ErrorCode;
 constexpr int textLimit = 4 * 1024 * 1024;
 constexpr int entryLimit = 512;
+constexpr int searchEntryLimit = 5000;
+constexpr qint64 searchByteLimit = 32 * 1024 * 1024;
+constexpr int searchDepthLimit = 32;
+constexpr int searchMatchLimit = 100;
 
 [[noreturn]] void fail(ErrorCode code, const char* reason) { throw pr::makeError(code, reason); }
 void checkpoint(const Cancelled& cancelled)
@@ -139,6 +145,11 @@ struct Chain {
     QString physical;
 
     HANDLE last() const { return handles.back().value; }
+    void leave(QString parent)
+    {
+        handles.pop_back();
+        physical = std::move(parent);
+    }
     void child(const QString& name, bool directory, bool listDirectory)
     {
         UNICODE_STRING component{};
@@ -197,24 +208,16 @@ Chain selected(const WorkspaceRoot& root, const QString& path, bool directory, c
     }
     return chain;
 }
-}
 
-WorkspaceRoot identify(const QString& path, const Cancelled& cancelled)
+template<class F> void entries(HANDLE directory, const Cancelled& cancelled, F visit)
 {
-    const auto absolute = absolutePath(path);
-    const auto chain = openRoot(absolute, false, cancelled);
-    return {absolute.display, identityOf(chain.last())};
-}
-
-WorkspaceListing list(const WorkspaceRoot& root, const QString& relative, const Cancelled& cancelled)
-{
-    auto chain = selected(root, relative, true, cancelled);
-    WorkspaceListing output;
-    alignas(FILE_ID_BOTH_DIR_INFO) std::array<BYTE, 64 * 1024> buffer;
+    struct alignas(FILE_ID_BOTH_DIR_INFO) DirectoryBuffer { std::array<BYTE, 64 * 1024> bytes; };
+    auto storage = std::make_unique<DirectoryBuffer>();
+    auto& buffer = storage->bytes;
     auto operation = FileIdBothDirectoryRestartInfo;
-    while (!output.truncated) {
+    for (;;) {
         checkpoint(cancelled);
-        if (!GetFileInformationByHandleEx(chain.last(), operation, buffer.data(), DWORD(buffer.size()))) {
+        if (!GetFileInformationByHandleEx(directory, operation, buffer.data(), DWORD(buffer.size()))) {
             if (GetLastError() == ERROR_NO_MORE_FILES) break;
             fail(ErrorCode::ConfigIo, "Cannot enumerate workspace folder");
         }
@@ -231,14 +234,127 @@ WorkspaceListing list(const WorkspaceRoot& root, const QString& relative, const 
                 entry.FileNameLength % sizeof(WCHAR) != 0 || (entry.NextEntryOffset % alignof(FILE_ID_BOTH_DIR_INFO)) != 0)
                 fail(ErrorCode::ConfigIo, "Invalid directory entry");
             const auto name = QString::fromWCharArray(entry.FileName, int(entry.FileNameLength / sizeof(WCHAR)));
-            if (safeName(name) && !(entry.FileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE))) {
-                if (output.entries.size() == entryLimit) { output.truncated = true; break; }
-                output.entries.append({name, bool(entry.FileAttributes & FILE_ATTRIBUTE_DIRECTORY)});
-            }
+            const bool available = safeName(name) && !(entry.FileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE));
+            if (!visit(name, bool(entry.FileAttributes & FILE_ATTRIBUTE_DIRECTORY), available)) return;
             if (!entry.NextEntryOffset) break;
             offset += entry.NextEntryOffset;
         }
     }
+}
+
+struct DecodedText {
+    QByteArray bytes, sha;
+    QString text;
+};
+
+std::optional<DecodedText> readHandle(HANDLE file, const QByteArray& expected, const Cancelled& cancelled, qint64& budget)
+{
+    LARGE_INTEGER size{};
+    if (!GetFileSizeEx(file, &size)) fail(ErrorCode::ConfigIo, "Cannot determine workspace file size");
+    if (size.QuadPart < 0 || size.QuadPart > textLimit) fail(ErrorCode::InvalidArgument, "Text preview exceeds 4 MiB");
+    if (size.QuadPart > budget) return {};
+    budget -= size.QuadPart;
+    QByteArray bytes(int(size.QuadPart), Qt::Uninitialized);
+    for (int offset = 0; offset < bytes.size();) {
+        checkpoint(cancelled);
+        DWORD count = 0;
+        const auto chunk = DWORD(std::min(64 * 1024, bytes.size() - offset));
+        if (!ReadFile(file, bytes.data() + offset, chunk, &count, nullptr) || !count)
+            fail(ErrorCode::ConfigIo, "Cannot read workspace text");
+        offset += int(count);
+    }
+    checkpoint(cancelled);
+    auto sha = QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex();
+    if (!expected.isEmpty() && expected != sha) fail(ErrorCode::ConfigConflict, "Workspace file content changed");
+    QTextCodec::ConverterState state;
+    auto text = QTextCodec::codecForName("UTF-8")->toUnicode(bytes.constData(), bytes.size(), &state);
+    if (state.invalidChars || state.remainingChars || text.contains(QChar::Null))
+        fail(ErrorCode::InvalidArgument, "Workspace file is not UTF-8 text");
+    checkpoint(cancelled);
+    return DecodedText{std::move(bytes), std::move(sha), std::move(text)};
+}
+
+struct Search {
+    const QString& query;
+    const Cancelled& cancelled;
+    WorkspaceMatches output;
+    int remainingEntries = searchEntryLimit;
+    qint64 remainingBytes = searchByteLimit;
+    bool limitReached = false;
+
+    void stopAtLimit()
+    {
+        output.truncated = limitReached = true;
+    }
+
+    void matchFile(Chain& chain, const QString& path)
+    {
+        const auto file = readHandle(chain.last(), {}, cancelled, remainingBytes);
+        if (!file) { stopAtLimit(); return; }
+        const QStringView text(file->text);
+        int start = 0;
+        for (qint64 line = 1; start < text.size(); ++line) {
+            checkpoint(cancelled);
+            const auto newline = text.indexOf(QChar('\n'), start);
+            const auto end = newline < 0 ? text.size() : newline;
+            auto current = text.mid(start, end - start);
+            if (current.endsWith(QChar('\r'))) current.chop(1);
+            const auto at = current.indexOf(query, 0, Qt::CaseInsensitive);
+            if (at >= 0) {
+                if (output.matches.size() == searchMatchLimit) { stopAtLimit(); return; }
+                auto left = std::max<qsizetype>(0, at - 60);
+                auto right = std::min(left + 240, current.size());
+                if (left > 0 && current.at(left).isLowSurrogate()) ++left;
+                if (right < current.size() && current.at(right).isLowSurrogate()) --right;
+                output.matches.append({path, line, current.mid(left, right - left).toString(), file->sha});
+            }
+            start = int(end + 1);
+        }
+    }
+
+    void visit(Chain& chain, const QString& relative, int depth)
+    {
+        entries(chain.last(), cancelled, [&](const QString& name, bool directory, bool available) {
+            if (!remainingEntries) { stopAtLimit(); return false; }
+            --remainingEntries;
+            if (!available) return true;
+            if (directory && depth == searchDepthLimit) { output.truncated = true; return true; }
+            const auto path = relative.isEmpty() ? name : relative + '/' + name;
+            auto parent = chain.physical;
+            const auto oldDepth = chain.handles.size();
+            try {
+                chain.child(name, directory, directory);
+                if (directory) visit(chain, path, depth + 1);
+                else matchFile(chain, path);
+            } catch (const pr::ErrorInfo& error) {
+                if (error.code == ErrorCode::OperationCancelled) throw;
+                if (directory) output.truncated = true;
+                else ++output.skippedFiles;
+            }
+            if (chain.handles.size() > oldDepth) chain.leave(std::move(parent));
+            return !limitReached;
+        });
+    }
+};
+}
+
+WorkspaceRoot identify(const QString& path, const Cancelled& cancelled)
+{
+    const auto absolute = absolutePath(path);
+    const auto chain = openRoot(absolute, false, cancelled);
+    return {absolute.display, identityOf(chain.last())};
+}
+
+WorkspaceListing list(const WorkspaceRoot& root, const QString& relative, const Cancelled& cancelled)
+{
+    const auto chain = selected(root, relative, true, cancelled);
+    WorkspaceListing output;
+    entries(chain.last(), cancelled, [&](const QString& name, bool directory, bool available) {
+        if (!available) return true;
+        if (output.entries.size() == entryLimit) { output.truncated = true; return false; }
+        output.entries.append({name, directory});
+        return true;
+    });
     std::sort(output.entries.begin(), output.entries.end(), [](const WorkspaceEntry& a, const WorkspaceEntry& b) {
         if (a.directory != b.directory) return a.directory;
         return a.name < b.name;
@@ -248,27 +364,21 @@ WorkspaceListing list(const WorkspaceRoot& root, const QString& relative, const 
 
 WorkspaceText read(const WorkspaceRoot& root, const QString& relative, const QByteArray& expected, const Cancelled& cancelled)
 {
-    auto chain = selected(root, relative, false, cancelled);
-    LARGE_INTEGER size{};
-    if (!GetFileSizeEx(chain.last(), &size)) fail(ErrorCode::ConfigIo, "Cannot determine workspace file size");
-    if (size.QuadPart < 0 || size.QuadPart > textLimit) fail(ErrorCode::InvalidArgument, "Text preview exceeds 4 MiB");
-    QByteArray bytes(int(size.QuadPart), Qt::Uninitialized);
-    for (int offset = 0; offset < bytes.size();) {
-        checkpoint(cancelled);
-        DWORD count = 0;
-        const auto chunk = DWORD(std::min(64 * 1024, bytes.size() - offset));
-        if (!ReadFile(chain.last(), bytes.data() + offset, chunk, &count, nullptr) || !count)
-            fail(ErrorCode::ConfigIo, "Cannot read workspace text");
-        offset += int(count);
-    }
+    const auto chain = selected(root, relative, false, cancelled);
+    qint64 budget = textLimit;
+    auto result = readHandle(chain.last(), expected, cancelled, budget).value();
+    return {std::move(result.bytes), std::move(result.sha)};
+}
+
+WorkspaceMatches search(const WorkspaceRoot& root, const QString& relative, const QString& query, const Cancelled& cancelled)
+{
+    if (query.trimmed().isEmpty() || query.size() > 160 ||
+        query.contains('\r') || query.contains('\n') || query.contains(QChar::Null))
+        fail(ErrorCode::InvalidArgument, "Enter one text query of up to 160 characters");
+    auto chain = selected(root, relative, true, cancelled);
+    Search search{query, cancelled};
+    search.visit(chain, relative, 0);
     checkpoint(cancelled);
-    const auto sha = QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex();
-    if (!expected.isEmpty() && expected != sha) fail(ErrorCode::ConfigConflict, "Workspace file content changed");
-    QTextCodec::ConverterState state;
-    const auto text = QTextCodec::codecForName("UTF-8")->toUnicode(bytes.constData(), bytes.size(), &state);
-    if (state.invalidChars || state.remainingChars || text.contains(QChar::Null))
-        fail(ErrorCode::InvalidArgument, "Workspace file is not UTF-8 text");
-    checkpoint(cancelled);
-    return {std::move(bytes), sha};
+    return std::move(search.output);
 }
 } // namespace files

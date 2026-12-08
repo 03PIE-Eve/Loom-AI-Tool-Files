@@ -10,7 +10,7 @@ namespace {
 namespace pr = plugin_runtime;
 using namespace loom_ai::ports;
 
-class FileService final : public WorkspaceFilesPort {
+class FileService final : public WorkspaceFilesPort, public WorkspaceSearchPort {
 public:
     FileService()
     {
@@ -44,6 +44,15 @@ public:
         return enqueue(cancel, std::move(out),
             [root = std::move(root), file = std::move(file), hash = std::move(hash)](const files::Cancelled& stop) {
                 return files::read(root, file, hash, stop);
+            });
+    }
+
+    Task search(WorkspaceRoot root, QString directory, QString query, pr::CancellationToken cancel,
+                std::shared_ptr<WorkspaceMatches> out) override
+    {
+        return enqueue(cancel, std::move(out),
+            [root = std::move(root), directory = std::move(directory), query = std::move(query)](const files::Cancelled& stop) {
+                return files::search(root, directory, query, stop);
             });
     }
 
@@ -132,8 +141,11 @@ plugin_runtime::Task<void> activateFiles(pr::Context root)
         }, "workspace file requests");
         if (!effect.hasValue()) return pr::failedTask(effect.error());
         const auto published = context.provide<WorkspaceFilesPort>({workspaceFilesKey}, service);
-        return published.hasValue() ? effect.value().ready() : pr::failedTask(published.error());
-    }, {}, {pr::ServiceOutput::of<WorkspaceFilesPort>({workspaceFilesKey})});
+        if (!published.hasValue()) return pr::failedTask(published.error());
+        const auto searchable = context.provide<WorkspaceSearchPort>({workspaceSearchKey}, service);
+        return searchable.hasValue() ? effect.value().ready() : pr::failedTask(searchable.error());
+    }, {}, {pr::ServiceOutput::of<WorkspaceFilesPort>({workspaceFilesKey}),
+            pr::ServiceOutput::of<WorkspaceSearchPort>({workspaceSearchKey})});
     const auto child = root.inject(publisher);
     return child.hasValue() ? pr::completedTask() : pr::failedTask(child.error());
 }

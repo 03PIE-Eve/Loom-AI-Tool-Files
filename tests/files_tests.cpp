@@ -1,0 +1,174 @@
+#include "files.hpp"
+#include <QCryptographicHash>
+#include <QDir>
+#include <QFile>
+#include <QTemporaryDir>
+#include <array>
+#include <cstring>
+#include <iostream>
+#include <optional>
+#include <stdexcept>
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <winioctl.h>
+
+namespace {
+using namespace files;
+using plugin_runtime::ErrorCode;
+#define CHECK(x) do { if (!(x)) throw std::runtime_error(#x); } while (false)
+const Cancelled active = [] { return false; };
+
+void write(const QString& path, const QByteArray& bytes)
+{
+    QFile file(path);
+    CHECK(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+    CHECK(file.write(bytes) == bytes.size());
+    CHECK(file.flush());
+}
+
+template<typename F> void rejected(F fn, std::optional<ErrorCode> expected = {})
+{
+    try {
+        fn();
+    } catch (const plugin_runtime::ErrorInfo& e) {
+        if (expected) CHECK(e.code == *expected);
+        return;
+    }
+    throw std::runtime_error("workspace path unexpectedly accepted");
+}
+
+bool contains(const WorkspaceListing& listing, const QString& name)
+{
+    for (const auto& e : listing.entries) if (e.name == name) return true;
+    return false;
+}
+
+// A local mount-point reparse record works on NTFS without symlink privileges.
+void junction(const QString& path, const QString& destination)
+{
+    CHECK(QDir().mkdir(path));
+    const auto native = QDir::toNativeSeparators(destination);
+    const auto target = QStringLiteral("\\??\\") + native;
+    const WORD subBytes = WORD(target.size() * 2), printBytes = WORD(native.size() * 2);
+    struct Header {
+        DWORD tag;
+        WORD length, reserved, subOffset, subLength, printOffset, printLength;
+    } header{IO_REPARSE_TAG_MOUNT_POINT, WORD(8 + subBytes + printBytes + 4), 0, 0, subBytes,
+             WORD(subBytes + 2), printBytes};
+    static_assert(sizeof(Header) == 16);
+    QByteArray buffer(int(header.length) + 8, '\0');
+    std::memcpy(buffer.data(), &header, sizeof(header));
+    std::memcpy(buffer.data() + sizeof(header), target.utf16(), subBytes);
+    std::memcpy(buffer.data() + sizeof(header) + header.printOffset, native.utf16(), printBytes);
+    const auto handle = CreateFileW(reinterpret_cast<LPCWSTR>(path.utf16()), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                                    FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    CHECK(handle != INVALID_HANDLE_VALUE);
+    DWORD ignored = 0;
+    const auto ok = DeviceIoControl(handle, FSCTL_SET_REPARSE_POINT, buffer.data(), DWORD(buffer.size()),
+                                    nullptr, 0, &ignored, nullptr);
+    CloseHandle(handle);
+    CHECK(ok);
+}
+
+void test()
+{
+    QTemporaryDir temp;
+    CHECK(temp.isValid());
+    const auto base = temp.filePath("selected");
+    const auto outside = temp.filePath("selected-sibling");
+    CHECK(QDir().mkpath(base + "/子目录"));
+    CHECK(QDir().mkdir(outside));
+    const auto text = QByteArray::fromHex("efbbbf") + QStringLiteral("正文🌳\r\n").toUtf8();
+    const auto digest = QCryptographicHash::hash(text, QCryptographicHash::Sha256).toHex();
+    write(base + "/子目录/节录.md", text);
+    write(outside + "/private.txt", "outside");
+
+    const auto root = identify(base, active);
+    CHECK(root.path == base && !root.identity.isEmpty());
+    CHECK(identify(QDir::toNativeSeparators(base), active).identity == root.identity);
+    const auto listing = list(root, {}, active);
+    CHECK(listing.entries.size() == 1 && listing.entries.front().directory && !listing.truncated);
+    CHECK(contains(list(root, "子目录", active), "节录.md"));
+    CHECK(read(root, "子目录/节录.md", digest, active).utf8 == text);
+    CHECK(read(root, "子目录/节录.md", {}, active).sha256 == digest);
+    CHECK(QDir().mkdir(base + "/empty"));
+    CHECK(list(root, "empty", active).entries.isEmpty());
+    write(base + "/empty/zero", {});
+    CHECK(read(root, "empty/zero", {}, active).utf8.isEmpty());
+    write(base + "/子目录/节录.md", "changed");
+    rejected([&] { read(root, "子目录/节录.md", digest, active); }, ErrorCode::ConfigConflict);
+
+    for (const auto& name : QStringList{"../selected-sibling/private.txt", "/private", "a/../private", "a//c",
+            "C:/windows", "C:private", "x:stream", "dir\\file", "NUL.txt", "COM¹.log", "CONOUT$", "bad. ", "."})
+        rejected([&] { read(root, name, {}, active); }, ErrorCode::InvalidArgument);
+    for (const auto& path : QStringList{"\\\\?\\C:\\", "\\\\.\\pipe\\foo", "//localhost/mailslot/x", "D:relative", "../folder"})
+        rejected([&] { identify(path, active); }, ErrorCode::InvalidArgument);
+    auto changedIdentity = root;
+    changedIdentity.identity += "x";
+    rejected([&] { list(changedIdentity, {}, active); }, ErrorCode::ConfigConflict);
+    const auto link = base + "/redirect";
+    junction(link, outside);
+    rejected([&] { identify(link, active); });
+    rejected([&] { list(root, "redirect", active); });
+    rejected([&] { read(root, "redirect/private.txt", {}, active); });
+    CHECK(!contains(list(root, {}, active), "redirect"));
+    CHECK(RemoveDirectoryW(reinterpret_cast<LPCWSTR>(link.utf16())));
+    const auto alias = base + "/hard.txt";
+    const auto source = outside + "/private.txt";
+    CHECK(CreateHardLinkW(reinterpret_cast<LPCWSTR>(alias.utf16()), reinterpret_cast<LPCWSTR>(source.utf16()), nullptr));
+    rejected([&] { read(root, "hard.txt", {}, active); }, ErrorCode::InvalidArgument);
+
+    write(base + "/binary", QByteArray("a\0b", 3));
+    rejected([&] { read(root, "binary", {}, active); }, ErrorCode::InvalidArgument);
+    write(base + "/invalid", QByteArray::fromHex("e29f"));
+    rejected([&] { read(root, "invalid", {}, active); }, ErrorCode::InvalidArgument);
+    QByteArray large(4 * 1024 * 1024, 'x');
+    write(base + "/limit", large);
+    CHECK(read(root, "limit", {}, active).utf8 == large);
+    large.append('x');
+    write(base + "/limit", large);
+    rejected([&] { read(root, "limit", {}, active); }, ErrorCode::InvalidArgument);
+    rejected([&] { list(root, {}, [] { return true; }); }, ErrorCode::OperationCancelled);
+    large.chop(1);
+    write(base + "/limit", large);
+    int polls = 0;
+    bool pinned = false;
+    CHECK(read(root, "limit", {}, [&] {
+        if (++polls == 30) {
+            const auto moved = base + "-unexpected";
+            pinned = !MoveFileExW(reinterpret_cast<LPCWSTR>(base.utf16()),
+                                  reinterpret_cast<LPCWSTR>(moved.utf16()), 0) &&
+                     GetLastError() == ERROR_SHARING_VIOLATION;
+        }
+        return false;
+    }).utf8 == large);
+    CHECK(pinned);
+    int chunks = 0;
+    rejected([&] { read(root, "limit", {}, [&] { return ++chunks >= 20; }); }, ErrorCode::OperationCancelled);
+
+    CHECK(QDir().mkdir(base + "/many"));
+    for (int i = 0; i < 512; ++i) write(base + "/many/" + QString::number(i), {});
+    auto many = list(root, "many", active);
+    CHECK(many.entries.size() == 512 && !many.truncated);
+    write(base + "/many/extra", {});
+    many = list(root, "many", active);
+    CHECK(many.entries.size() == 512 && many.truncated);
+    int visits = 0;
+    rejected([&] { list(root, "many", [&] { return ++visits >= 25; }); }, ErrorCode::OperationCancelled);
+
+    CHECK(QDir().rename(base, base + "-old"));
+    CHECK(QDir().mkdir(base));
+    write(base + "/entry", "new identity");
+    rejected([&] { read(root, "entry", {}, active); }, ErrorCode::ConfigConflict);
+}
+}
+
+int main()
+{
+    try { test(); }
+    catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
+    catch (const plugin_runtime::ErrorInfo& e) { std::cerr << e.message << '\n'; return 1; }
+    return 0;
+}

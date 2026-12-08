@@ -1,0 +1,181 @@
+﻿#include "service.hpp"
+#include <loom_ai/workspace_files.hpp>
+#include <plugin_runtime/kernel.hpp>
+#include <plugin_runtime/qt/scheduler.hpp>
+#include <QCoreApplication>
+#include <QCryptographicHash>
+#include <QElapsedTimer>
+#include <QFile>
+#include <QTemporaryDir>
+#include <QThread>
+#include <cstdio>
+#include <stdexcept>
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <winioctl.h>
+
+namespace {
+namespace pr = plugin_runtime;
+using namespace loom_ai::ports;
+using Binding = pr::ServiceRef<WorkspaceFilesPort>;
+
+void check(bool value, const char* message)
+{
+    if (!value) throw std::runtime_error(message);
+}
+
+template<class F> void waitFor(F ready, const char* message)
+{
+    QElapsedTimer timer;
+    timer.start();
+    while (!ready() && timer.elapsed() < 5000) {
+        QCoreApplication::processEvents();
+        QThread::msleep(1);
+    }
+    check(ready(), message);
+}
+
+template<class T> auto resultOf(const pr::Task<T>& task)
+{
+    waitFor([&] { return task.isReady(); }, "runtime task did not settle");
+    return task.tryResult();
+}
+
+struct Handle {
+    HANDLE value;
+    ~Handle() { close(); }
+    void close()
+    {
+        if (value && value != INVALID_HANDLE_VALUE) CloseHandle(value);
+        value = nullptr;
+    }
+};
+
+// A batch oplock acknowledges the worker's actual open attempt and holds it until release.
+// This makes both the queue position and the in-flight stop observable without timing assumptions.
+class ReadGate {
+    Handle event_, file_;
+    OVERLAPPED request_{};
+public:
+    explicit ReadGate(const QString& path)
+        : event_{CreateEventW(nullptr, TRUE, FALSE, nullptr)},
+          file_{CreateFileW(reinterpret_cast<LPCWSTR>(path.utf16()), GENERIC_READ,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                            FILE_FLAG_OVERLAPPED, nullptr)}
+    {
+        check(event_.value && file_.value != INVALID_HANDLE_VALUE, "cannot open temporary oplock fixture");
+        request_.hEvent = event_.value;
+        DWORD returned = 0;
+        check(!DeviceIoControl(file_.value, FSCTL_REQUEST_BATCH_OPLOCK, nullptr, 0, nullptr, 0, &returned, &request_)
+              && GetLastError() == ERROR_IO_PENDING, "temporary volume did not grant a batch oplock");
+    }
+    ReadGate(const ReadGate&) = delete;
+    ReadGate& operator=(const ReadGate&) = delete;
+    ~ReadGate() { release(); }
+    void awaitReader() const
+    {
+        waitFor([&] { return WaitForSingleObject(event_.value, 0) == WAIT_OBJECT_0; }, "worker did not reach its open");
+    }
+    void release()
+    {
+        if (!file_.value) return;
+        CancelIoEx(file_.value, &request_);
+        DWORD returned = 0;
+        GetOverlappedResult(file_.value, &request_, &returned, TRUE);
+        file_.close();
+    }
+};
+
+Binding findFiles(pr::Kernel& kernel)
+{
+    waitFor([&] { return kernel.services().find<WorkspaceFilesPort>({workspaceFilesKey}).hasValue(); }, "files service not published");
+    return kernel.services().find<WorkspaceFilesPort>({workspaceFilesKey}).value();
+}
+
+WorkspaceRoot exercise(const Binding& ref, const QString& path, const QByteArray& bytes)
+{
+    auto root = std::make_shared<WorkspaceRoot>();
+    check(resultOf(ref.invoke([&](auto& port) { return port.identify(path, {}, root); }))->hasValue(), "identify failed");
+    check(root->path == path && !root->identity.isEmpty(), "invalid selected root");
+    auto list = std::make_shared<WorkspaceListing>();
+    check(resultOf(ref.invoke([&](auto& port) { return port.list(*root, {}, {}, list); }))->hasValue(), "list failed");
+    check(!list->truncated && list->entries.size() == 1 && !list->entries.front().directory &&
+          list->entries.front().name == "notes.md", "incorrect listing");
+    const auto hash = QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex();
+    auto out = std::make_shared<WorkspaceText>();
+    check(resultOf(ref.invoke([&](auto& port) { return port.readText(*root, "notes.md", hash, {}, out); }))->hasValue(), "read failed");
+    check(out->utf8 == bytes && out->sha256 == hash, "raw snapshot or digest changed");
+    return *root;
+}
+
+void scenario()
+{
+    QTemporaryDir folder;
+    check(folder.isValid(), "temporary root missing");
+    const auto path = folder.filePath("notes.md");
+    const auto bytes = QStringLiteral("测试资料\r\n").toUtf8();
+    {
+        QFile file(path);
+        check(file.open(QIODevice::WriteOnly) && file.write(bytes) == bytes.size(), "cannot write test material");
+    }
+    auto scheduler = std::make_shared<pr::qt::QtScheduler>();
+    pr::Kernel kernel(scheduler);
+    auto runtime = kernel.registerPlugin("files-test", activateFiles).value();
+    auto instance = kernel.mount(runtime).value();
+    check(resultOf(instance.whenActiveAfter())->hasValue(), "files plugin did not activate");
+    const auto binding = findFiles(kernel);
+    const auto root = exercise(binding, folder.path(), bytes);
+    auto out = std::make_shared<WorkspaceText>();
+    const auto read = [&] { return binding.invoke([&](auto& port) { return port.readText(root, "notes.md", {}, {}, out); }); };
+    {
+        ReadGate gate(path);
+        auto first = read();
+        gate.awaitReader();
+        pr::CancellationSource cancel;
+        auto pending = std::make_shared<WorkspaceListing>();
+        auto queued = binding.invoke([&](auto& port) { return port.list(root, {}, cancel.token(), pending); });
+        check(!queued.isReady() && !first.isReady(), "queued request was not admitted behind the active read");
+        cancel.requestCancel();
+        gate.release();
+        check(resultOf(first)->hasValue() && out->utf8 == bytes, "queued cancellation affected the active read");
+        const auto rejected = resultOf(queued);
+        check(!rejected->hasValue() && rejected->error().code == pr::ErrorCode::OperationCancelled && pending->entries.isEmpty(),
+              "cancelled queued request published output");
+    }
+    {
+        ReadGate gate(path);
+        *out = {};
+        auto inFlight = read();
+        gate.awaitReader();
+        auto queuedOut = std::make_shared<WorkspaceText>();
+        auto queued = binding.invoke([&](auto& port) { return port.readText(root, "notes.md", {}, {}, queuedOut); });
+        auto stopped = instance.stop();
+        waitFor([&] { return !kernel.services().find<WorkspaceFilesPort>({workspaceFilesKey}).hasValue(); }, "retiring service still available");
+        check(!stopped.isReady() && !inFlight.isReady(), "retirement passed outstanding native IO");
+        gate.release();
+        check(resultOf(stopped)->hasValue(), "plugin did not drain");
+        check(inFlight.isReady() && queued.isReady(), "stop completed before request settlement");
+        const auto activeResult = resultOf(inFlight);
+        const auto queuedResult = resultOf(queued);
+        check(!activeResult->hasValue() && activeResult->error().code == pr::ErrorCode::OperationCancelled &&
+              !queuedResult->hasValue() && queuedResult->error().code == pr::ErrorCode::OperationCancelled &&
+              out->utf8.isEmpty() && queuedOut->utf8.isEmpty(), "retired requests published output");
+    }
+    auto replacement = kernel.mount(runtime).value();
+    check(resultOf(replacement.whenActiveAfter())->hasValue(), "second activation failed");
+    const auto next = findFiles(kernel);
+    check(!resultOf(read())->hasValue(), "old binding acquired the replacement");
+    check(exercise(next, folder.path(), bytes).identity == root.identity, "restarted plugin lost on-disk root identity");
+    check(resultOf(replacement.stop())->hasValue(), "second plugin stop failed");
+    const auto closed = resultOf(kernel.close());
+    check(closed->hasValue() && closed->value().quiescent, "kernel has outstanding work");
+}
+}
+int main(int argc, char** argv)
+{
+    QCoreApplication app(argc, argv);
+    try { scenario(); return 0; }
+    catch (const std::exception& error) { std::fprintf(stderr, "%s\n", error.what()); return 1; }
+}

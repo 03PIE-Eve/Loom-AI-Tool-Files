@@ -1,0 +1,11 @@
+#pragma once
+#include <loom_ai/workspace_files.hpp>
+#include <functional>
+
+namespace files {
+using Cancelled = std::function<bool()>;
+using namespace loom_ai::ports;
+WorkspaceRoot identify(const QString& path, const Cancelled& cancelled);
+WorkspaceListing list(const WorkspaceRoot& root, const QString& relative, const Cancelled& cancelled);
+WorkspaceText read(const WorkspaceRoot& root, const QString& relative, const QByteArray& expected, const Cancelled& cancelled);
+}

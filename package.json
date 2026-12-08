@@ -1,0 +1,8 @@
+{
+  "formatVersion": 1,
+  "kind": "service",
+  "name": "Loom AI Workspace Files",
+  "publisher": "Loom AI",
+  "categories": ["Workspace"],
+  "description": "Browse a selected workspace directory and preview version-checked text files."
+}

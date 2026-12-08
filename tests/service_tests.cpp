@@ -1,6 +1,7 @@
 ﻿#include "service.hpp"
 #include <loom_ai/workspace_files.hpp>
 #include <loom_ai/workspace_search.hpp>
+#include <loom_ai/workspace_review.hpp>
 #include <plugin_runtime/kernel.hpp>
 #include <plugin_runtime/qt/scheduler.hpp>
 #include <QCoreApplication>
@@ -128,6 +129,14 @@ void scenario()
     check(resultOf(instance.whenActiveAfter())->hasValue(), "files plugin did not activate");
     const auto binding = findFiles(kernel);
     const auto root = exercise(binding, folder.path(), bytes);
+    const auto review = kernel.services().find<WorkspaceReviewPort>({workspaceReviewKey}).value();
+    const auto checkpoint = std::make_shared<WorkspaceReviewSnapshot>();
+    check(resultOf(review.invoke([&](auto& port) { return port.capture(root, {}, {}, checkpoint); }))->hasValue(),
+          "capture did not settle");
+    check(checkpoint->files.size() == 1 && checkpoint->files.front().utf8 == bytes, "capture changed source bytes");
+    const auto report = std::make_shared<WorkspaceReviewReport>();
+    check(resultOf(review.invoke([&](auto& port) { return port.compare(*checkpoint, *checkpoint, {}, report); }))->hasValue() &&
+          report->changes.isEmpty() && !report->incomplete, "unchanged review did not settle");
     const auto search = kernel.services().find<WorkspaceSearchPort>({workspaceSearchKey}).value();
     const auto results = std::make_shared<WorkspaceMatches>();
     check(resultOf(search.invoke([&](auto& port) {

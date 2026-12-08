@@ -1,6 +1,7 @@
 #pragma once
 #include <loom_ai/workspace_files.hpp>
 #include <loom_ai/workspace_search.hpp>
+#include <loom_ai/workspace_review.hpp>
 #include <functional>
 
 namespace files {
@@ -11,4 +12,7 @@ WorkspaceListing list(const WorkspaceRoot& root, const QString& relative, const 
 WorkspaceText read(const WorkspaceRoot& root, const QString& relative, const QByteArray& expected, const Cancelled& cancelled);
 WorkspaceMatches search(const WorkspaceRoot& root, const QString& relative, const QString& query,
                         const Cancelled& cancelled);
+WorkspaceReviewSnapshot capture(const WorkspaceRoot&, const QString& relative, const Cancelled&);
+WorkspaceReviewReport compare(const WorkspaceReviewSnapshot& before, const WorkspaceReviewSnapshot& after,
+                              const Cancelled&);
 }

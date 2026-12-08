@@ -8,6 +8,7 @@
 #include <iostream>
 #include <optional>
 #include <stdexcept>
+#include <string_view>
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -219,11 +220,74 @@ void searchTest()
     CHECK(QDir().rename(base, base + "-old") && QDir().mkdir(base));
     rejected([&] { search(root, {}, "alpha", active); }, ErrorCode::ConfigConflict);
 }
+
+void reviewTest()
+{
+    namespace pr = plugin_runtime;
+    QTemporaryDir temp;
+    CHECK(temp.isValid());
+    const auto base = temp.filePath("workspace");
+    CHECK(QDir().mkpath(base + "/chapter/.git"));
+    write(base + "/chapter/.git/config", "excluded");
+    write(base + "/outside.txt", "outside");
+    write(base + "/chapter/edit.md", "first\nprevious\nlast\n");
+    write(base + "/chapter/remove.md", "removed\n");
+    write(base + "/chapter/empty.md", {});
+    write(base + "/chapter/binary", QByteArray("a\0b", 3));
+    write(base + "/chapter/eol", "LF only\n");
+    write(base + "/chapter/many-lines", QByteArray("same\n").repeated(4097));
+    const auto root = identify(base, active);
+    CHECK(read(root, "chapter/edit.md", {}, active).utf8 == QByteArray("first\nprevious\nlast\n"));
+    const auto before = capture(root, "chapter", active);
+    CHECK(!before.incomplete && before.files.size() == 6);
+    CHECK(QFile::remove(base + "/chapter/remove.md"));
+    write(base + "/chapter/add.md", "added\n");
+    write(base + "/chapter/empty.md", "new line\n");
+    write(base + "/chapter/edit.md", "first\r\nreplacement\r\ninserted\r\nlast\r\n");
+    write(base + "/chapter/eol", "LF only\r\n");
+    write(base + "/chapter/many-lines", QByteArray("same\n").repeated(4097) + "changed\n");
+    const auto after = capture(root, "chapter", active);
+    const auto report = compare(before, after, active);
+    const auto find = [](const WorkspaceReviewReport& result, const QString& path) {
+        for (const auto& change : result.changes)
+            if (change.relativeFile == path) return change;
+        throw std::runtime_error("Missing tested change");
+    };
+    if (!report.incomplete || report.changes.size() != 6) {
+        std::cerr << "incomplete=" << report.incomplete << ", changes=" << report.changes.size() << '\n';
+        for (const auto& change : report.changes)
+            std::cerr << change.relativeFile.toStdString() << ' ' << static_cast<int>(change.kind) << ' '
+                      << change.added << ' ' << change.removed << '\n';
+        throw std::runtime_error("Unexpected comparison coverage");
+    }
+    const auto edited = find(report, "chapter/edit.md");
+    CHECK(edited.kind == WorkspaceReviewKind::Modified && edited.added == 2 && edited.removed == 1);
+    CHECK(edited.lines.size() == 5 && edited.lines.front().before == 1 && edited.lines.front().after == 1 &&
+          edited.lines.back().before == 3 && edited.lines.back().after == 4);
+    CHECK(find(report, "chapter/add.md").kind == WorkspaceReviewKind::Added);
+    CHECK(find(report, "chapter/remove.md").kind == WorkspaceReviewKind::Removed);
+    const auto empty = find(report, "chapter/empty.md");
+    CHECK(empty.kind == WorkspaceReviewKind::Modified && empty.added == 1 && empty.removed == 0);
+    CHECK(find(report, "chapter/binary").kind == WorkspaceReviewKind::Unavailable);
+    CHECK(find(report, "chapter/many-lines").kind == WorkspaceReviewKind::Unavailable);
+    auto missing = before;
+    missing.incomplete = true;
+    CHECK(find(compare(missing, after, active), "chapter/add.md").kind == WorkspaceReviewKind::Unavailable);
+    auto bad = before;
+    bad.files.front().sha256 = QByteArray(64, '1');
+    rejected([&] { compare(bad, after, active); }, pr::ErrorCode::InvalidArgument);
+    rejected([&] { compare(before, capture(root, {}, active), active); }, pr::ErrorCode::InvalidArgument);
+    rejected([&] { capture(root, "chapter/.git", active); }, pr::ErrorCode::InvalidArgument);
+    rejected([&] { compare(before, after, [] { return true; }); }, pr::ErrorCode::OperationCancelled);
+}
 }
 
-int main()
+int main(int argc, char** argv)
 {
-    try { test(); searchTest(); }
+    try {
+        if (argc == 2 && std::string_view(argv[1]) == "review") reviewTest();
+        else { test(); searchTest(); }
+    }
     catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
     catch (const plugin_runtime::ErrorInfo& e) { std::cerr << e.message << '\n'; return 1; }
     return 0;

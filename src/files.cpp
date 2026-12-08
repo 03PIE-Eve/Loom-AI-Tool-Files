@@ -24,6 +24,9 @@ constexpr int searchEntryLimit = 5000;
 constexpr qint64 searchByteLimit = 32 * 1024 * 1024;
 constexpr int searchDepthLimit = 32;
 constexpr int searchMatchLimit = 100;
+constexpr int reviewEntryLimit = 512;
+constexpr qint64 reviewByteLimit = 8 * 1024 * 1024;
+constexpr qint64 reviewFileLimit = 256 * 1024;
 
 [[noreturn]] void fail(ErrorCode code, const char* reason) { throw pr::makeError(code, reason); }
 void checkpoint(const Cancelled& cancelled)
@@ -150,6 +153,17 @@ struct Chain {
         handles.pop_back();
         physical = std::move(parent);
     }
+    template<class F> void within(const QString& name, bool directory, F visit)
+    {
+        auto parent = physical;
+        child(name, directory, directory);
+        struct Restore {
+            Chain& chain;
+            QString parent;
+            ~Restore() { chain.leave(std::move(parent)); }
+        } restore{*this, std::move(parent)};
+        visit();
+    }
     void child(const QString& name, bool directory, bool listDirectory)
     {
         UNICODE_STRING component{};
@@ -247,11 +261,12 @@ struct DecodedText {
     QString text;
 };
 
-std::optional<DecodedText> readHandle(HANDLE file, const QByteArray& expected, const Cancelled& cancelled, qint64& budget)
+std::optional<DecodedText> readHandle(HANDLE file, const QByteArray& expected, const Cancelled& cancelled,
+                                      qint64& budget, qint64 maxFile = textLimit)
 {
     LARGE_INTEGER size{};
     if (!GetFileSizeEx(file, &size)) fail(ErrorCode::ConfigIo, "Cannot determine workspace file size");
-    if (size.QuadPart < 0 || size.QuadPart > textLimit) fail(ErrorCode::InvalidArgument, "Text preview exceeds 4 MiB");
+    if (size.QuadPart < 0 || size.QuadPart > maxFile) fail(ErrorCode::InvalidArgument, "File exceeds the text size limit");
     if (size.QuadPart > budget) return {};
     budget -= size.QuadPart;
     QByteArray bytes(int(size.QuadPart), Qt::Uninitialized);
@@ -320,19 +335,57 @@ struct Search {
             if (!available) return true;
             if (directory && depth == searchDepthLimit) { output.truncated = true; return true; }
             const auto path = relative.isEmpty() ? name : relative + '/' + name;
-            auto parent = chain.physical;
-            const auto oldDepth = chain.handles.size();
             try {
-                chain.child(name, directory, directory);
-                if (directory) visit(chain, path, depth + 1);
-                else matchFile(chain, path);
+                chain.within(name, directory, [&] {
+                    if (directory) visit(chain, path, depth + 1);
+                    else matchFile(chain, path);
+                });
             } catch (const pr::ErrorInfo& error) {
                 if (error.code == ErrorCode::OperationCancelled) throw;
                 if (directory) output.truncated = true;
                 else ++output.skippedFiles;
             }
-            if (chain.handles.size() > oldDepth) chain.leave(std::move(parent));
             return !limitReached;
+        });
+    }
+};
+
+struct Capture {
+    const Cancelled& cancelled;
+    WorkspaceReviewSnapshot snapshot;
+    int remainingEntries = searchEntryLimit;
+    qint64 remainingBytes = reviewByteLimit;
+
+    void visit(Chain& chain, const QString& relative, int depth)
+    {
+        entries(chain.last(), cancelled, [&](const QString& name, bool directory, bool available) {
+            if (!remainingEntries) { snapshot.incomplete = true; return false; }
+            --remainingEntries;
+            if (!safeName(name) || name.compare(QStringLiteral(".git"), Qt::CaseInsensitive) == 0) return true;
+            const auto path = relative.isEmpty() ? name : relative + '/' + name;
+            if (directory && depth == searchDepthLimit) { snapshot.incomplete = true; return true; }
+            if (!directory && snapshot.files.size() == reviewEntryLimit) { snapshot.incomplete = true; return false; }
+            if (!available) {
+                if (directory) snapshot.incomplete = true;
+                else snapshot.files.append({path, {}, {}});
+                return true;
+            }
+            try {
+                chain.within(name, directory, [&] {
+                    if (directory) {
+                        visit(chain, path, depth + 1);
+                    } else {
+                        auto file = readHandle(chain.last(), {}, cancelled, remainingBytes, reviewFileLimit);
+                        if (file) snapshot.files.append({path, std::move(file->bytes), std::move(file->sha)});
+                        else snapshot.files.append({path, {}, {}});
+                    }
+                });
+            } catch (const pr::ErrorInfo& error) {
+                if (error.code == ErrorCode::OperationCancelled) throw;
+                if (directory) snapshot.incomplete = true;
+                else snapshot.files.append({path, {}, {}});
+            }
+            return true;
         });
     }
 };
@@ -380,5 +433,18 @@ WorkspaceMatches search(const WorkspaceRoot& root, const QString& relative, cons
     search.visit(chain, relative, 0);
     checkpoint(cancelled);
     return std::move(search.output);
+}
+
+WorkspaceReviewSnapshot capture(const WorkspaceRoot& root, const QString& relative, const Cancelled& cancelled)
+{
+    const auto parts = relativePath(relative, true);
+    for (const auto& part : parts)
+        if (part.compare(QStringLiteral(".git"), Qt::CaseInsensitive) == 0)
+            fail(ErrorCode::InvalidArgument, "Version control metadata is outside review scope");
+    auto chain = selected(root, relative, true, cancelled);
+    Capture review{cancelled, {root, relative, {}, false}};
+    review.visit(chain, relative, 0);
+    checkpoint(cancelled);
+    return std::move(review.snapshot);
 }
 } // namespace files

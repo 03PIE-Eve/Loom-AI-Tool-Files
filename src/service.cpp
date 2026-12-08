@@ -10,7 +10,7 @@ namespace {
 namespace pr = plugin_runtime;
 using namespace loom_ai::ports;
 
-class FileService final : public WorkspaceFilesPort, public WorkspaceSearchPort {
+class FileService final : public WorkspaceFilesPort, public WorkspaceSearchPort, public WorkspaceReviewPort {
 public:
     FileService()
     {
@@ -53,6 +53,24 @@ public:
         return enqueue(cancel, std::move(out),
             [root = std::move(root), directory = std::move(directory), query = std::move(query)](const files::Cancelled& stop) {
                 return files::search(root, directory, query, stop);
+            });
+    }
+
+    Task capture(WorkspaceRoot root, QString directory, pr::CancellationToken cancel,
+                 std::shared_ptr<WorkspaceReviewSnapshot> out) override
+    {
+        return enqueue(cancel, std::move(out),
+            [root = std::move(root), directory = std::move(directory)](const files::Cancelled& stop) {
+                return files::capture(root, directory, stop);
+            });
+    }
+
+    Task compare(WorkspaceReviewSnapshot before, WorkspaceReviewSnapshot after, pr::CancellationToken cancel,
+                 std::shared_ptr<WorkspaceReviewReport> out) override
+    {
+        return enqueue(cancel, std::move(out),
+            [before = std::move(before), after = std::move(after)](const files::Cancelled& stop) {
+                return files::compare(before, after, stop);
             });
     }
 
@@ -143,9 +161,12 @@ plugin_runtime::Task<void> activateFiles(pr::Context root)
         const auto published = context.provide<WorkspaceFilesPort>({workspaceFilesKey}, service);
         if (!published.hasValue()) return pr::failedTask(published.error());
         const auto searchable = context.provide<WorkspaceSearchPort>({workspaceSearchKey}, service);
-        return searchable.hasValue() ? effect.value().ready() : pr::failedTask(searchable.error());
+        if (!searchable.hasValue()) return pr::failedTask(searchable.error());
+        const auto review = context.provide<WorkspaceReviewPort>({workspaceReviewKey}, service);
+        return review.hasValue() ? effect.value().ready() : pr::failedTask(review.error());
     }, {}, {pr::ServiceOutput::of<WorkspaceFilesPort>({workspaceFilesKey}),
-            pr::ServiceOutput::of<WorkspaceSearchPort>({workspaceSearchKey})});
+            pr::ServiceOutput::of<WorkspaceSearchPort>({workspaceSearchKey}),
+            pr::ServiceOutput::of<WorkspaceReviewPort>({workspaceReviewKey})});
     const auto child = root.inject(publisher);
     return child.hasValue() ? pr::completedTask() : pr::failedTask(child.error());
 }

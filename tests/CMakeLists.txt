@@ -1,6 +1,7 @@
 add_executable(loom_ai_workspace_files_tests files_tests.cpp)
 target_link_libraries(loom_ai_workspace_files_tests PRIVATE loom_ai_files_service)
 add_test(NAME loom_ai.workspace_files COMMAND loom_ai_workspace_files_tests)
+add_test(NAME loom_ai.workspace_review COMMAND loom_ai_workspace_files_tests review)
 add_executable(loom_ai_files_service_tests service_tests.cpp)
 target_link_libraries(loom_ai_files_service_tests PRIVATE loom_ai_files_service PluginRuntime::Qt)
 add_test(NAME loom_ai.workspace_files_service COMMAND loom_ai_files_service_tests)

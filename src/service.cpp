@@ -1,5 +1,6 @@
 #include "service.hpp"
 #include "files.hpp"
+#include "workspace_browser_panel.hpp"
 #include <QTimer>
 #include <chrono>
 #include <deque>
@@ -11,7 +12,7 @@ namespace pr = plugin_runtime;
 using namespace loom_ai::ports;
 
 class FileService final : public WorkspaceFilesPort, public WorkspaceSearchPort, public WorkspaceReviewPort,
-                          public WorkspaceMediaPort, public WorkspaceQueryPort {
+                          public WorkspaceMediaPort, public WorkspaceQueryPort, public WorkspaceBrowserPort {
 public:
     FileService()
     {
@@ -20,6 +21,12 @@ public:
     }
 
     void bind(pr::CancellationToken token) { lifetime_ = std::move(token); }
+    std::unique_ptr<WorkspaceBrowserPanel> create(WorkspaceBrowserCallbacks callbacks) override
+    {
+        if (retiring_) return {};
+        return loom_ai::files_ui::makeBrowserPanel({*this, *this, *this, *this}, std::move(callbacks), lifetime_);
+    }
+
     Task retire()
     {
         retiring_ = true;
@@ -186,12 +193,15 @@ plugin_runtime::Task<void> activateFiles(pr::Context root)
         const auto media = context.provide<WorkspaceMediaPort>({workspaceMediaKey}, service);
         if (!media.hasValue()) return pr::failedTask(media.error());
         const auto query = context.provide<WorkspaceQueryPort>({workspaceQueryKey}, service);
-        return query.hasValue() ? effect.value().ready() : pr::failedTask(query.error());
+        if (!query.hasValue()) return pr::failedTask(query.error());
+        const auto browser = context.provide<WorkspaceBrowserPort>({workspaceBrowserKey}, service);
+        return browser.hasValue() ? effect.value().ready() : pr::failedTask(browser.error());
     }, {}, {pr::ServiceOutput::of<WorkspaceFilesPort>({workspaceFilesKey}),
             pr::ServiceOutput::of<WorkspaceSearchPort>({workspaceSearchKey}),
             pr::ServiceOutput::of<WorkspaceReviewPort>({workspaceReviewKey}),
             pr::ServiceOutput::of<WorkspaceMediaPort>({workspaceMediaKey}),
-            pr::ServiceOutput::of<WorkspaceQueryPort>({workspaceQueryKey})});
+            pr::ServiceOutput::of<WorkspaceQueryPort>({workspaceQueryKey}),
+            pr::ServiceOutput::of<WorkspaceBrowserPort>({workspaceBrowserKey})});
     const auto child = root.inject(publisher);
     return child.hasValue() ? pr::completedTask() : pr::failedTask(child.error());
 }

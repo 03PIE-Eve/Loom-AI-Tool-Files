@@ -14,3 +14,8 @@ add_executable(loom_ai_files_service_tests service_tests.cpp)
 target_link_libraries(loom_ai_files_service_tests PRIVATE loom_ai_files_service PluginRuntime::Qt Qt5::Gui)
 add_test(NAME loom_ai.workspace_files_service COMMAND loom_ai_files_service_tests)
 set_tests_properties(loom_ai.workspace_files_service PROPERTIES TIMEOUT 45)
+
+option(LOOM_AI_FILES_INSTALLED_TESTS "Verify the Files browser in an installed Loom workspace" OFF)
+if(LOOM_AI_FILES_INSTALLED_TESTS)
+    add_subdirectory(integration)
+endif()

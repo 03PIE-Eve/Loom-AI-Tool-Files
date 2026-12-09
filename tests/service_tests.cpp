@@ -1,6 +1,7 @@
 ﻿#include "service.hpp"
 #include <loom_ai/workspace_files.hpp>
 #include <loom_ai/workspace_media.hpp>
+#include <loom_ai/workspace_query.hpp>
 #include <loom_ai/workspace_search.hpp>
 #include <loom_ai/workspace_review.hpp>
 #include <plugin_runtime/kernel.hpp>
@@ -147,6 +148,20 @@ void scenario()
     check(results->matches.size() == 1 && results->matches.front().relativeFile == "notes.md" &&
           results->matches.front().line == 1 && results->matches.front().excerpt == QString::fromUtf8(bytes).trimmed(),
           "search did not return the verified first line");
+    const auto advanced = kernel.services().find<WorkspaceQueryPort>({workspaceQueryKey}).value();
+    const auto advancedResult = std::make_shared<WorkspaceQueryResult>();
+    const auto query = [&](WorkspaceQuerySpec spec, pr::CancellationToken cancel) {
+        return advanced.invoke([root, spec, cancel, advancedResult](auto& port) {
+            return port.query(root, {}, spec, cancel, advancedResult);
+        });
+    };
+    const WorkspaceQuerySpec glob{WorkspaceQueryKind::Glob, "*.md", {}};
+    const WorkspaceQuerySpec regex{WorkspaceQueryKind::Regex, QStringLiteral("^测试资.$"), "*.md"};
+    check(resultOf(query(glob, {}))->hasValue() && advancedResult->matches.isEmpty() && advancedResult->paths.size() == 1 &&
+          advancedResult->paths.front().relativeFile == "notes.md", "path query returned an invalid result");
+    check(resultOf(query(regex, {}))->hasValue() && advancedResult->paths.isEmpty() && advancedResult->matches.size() == 1 &&
+          advancedResult->matches.front().column == 0 && advancedResult->matches.front().length == 4 &&
+          advancedResult->matches.front().match.sha256 == results->matches.front().sha256, "regex query lost the verified range");
     const auto media = kernel.services().find<WorkspaceMediaPort>({workspaceMediaKey}).value();
     const auto imagePath = folder.filePath("picture.png");
     QImage expectedImage(14, 9, QImage::Format_RGB32);
@@ -176,7 +191,8 @@ void scenario()
         pr::CancellationSource cancel;
         const auto queued = render({}, cancel.token(), changedOutput);
         const auto queuedSearch = search.invoke([&](auto& port) { return port.search(root, {}, "notes", cancel.token(), results); });
-        check(!queued.isReady() && !queuedSearch.isReady() && !first.isReady(),
+        const auto queuedQuery = query(glob, cancel.token());
+        check(!queued.isReady() && !queuedSearch.isReady() && !queuedQuery.isReady() && !first.isReady(),
               "queued requests were not admitted behind the active read");
         cancel.requestCancel();
         gate.release();
@@ -187,6 +203,9 @@ void scenario()
         const auto rejectedSearch = resultOf(queuedSearch);
         check(!rejectedSearch->hasValue() && rejectedSearch->error().code == pr::ErrorCode::OperationCancelled &&
               results->matches.size() == 1, "cancelled queued search request published output");
+        const auto rejectedQuery = resultOf(queuedQuery);
+        check(!rejectedQuery->hasValue() && rejectedQuery->error().code == pr::ErrorCode::OperationCancelled &&
+              advancedResult->matches.size() == 1 && advancedResult->paths.isEmpty(), "cancelled query published output");
     }
     {
         ReadGate gate(path);
@@ -198,6 +217,7 @@ void scenario()
         auto stopped = instance.stop();
         waitFor([&] { return !kernel.services().find<WorkspaceFilesPort>({workspaceFilesKey}).hasValue(); }, "retiring service still available");
         check(!kernel.services().find<WorkspaceMediaPort>({workspaceMediaKey}).hasValue(), "retiring media service still available");
+        check(!kernel.services().find<WorkspaceQueryPort>({workspaceQueryKey}).hasValue(), "retiring query service still available");
         check(!stopped.isReady() && !inFlight.isReady(), "retirement passed outstanding native IO");
         gate.release();
         check(resultOf(stopped)->hasValue(), "plugin did not drain");
@@ -213,6 +233,7 @@ void scenario()
     const auto next = findFiles(kernel);
     check(!resultOf(read())->hasValue(), "old binding acquired the replacement");
     check(!resultOf(render({}, {}, changedOutput))->hasValue(), "old media binding acquired the replacement");
+    check(!resultOf(query(glob, {}))->hasValue(), "old query binding acquired the replacement");
     check(QFile::remove(imagePath), "cannot remove image fixture");
     check(exercise(next, folder.path(), bytes).identity == root.identity, "restarted plugin lost on-disk root identity");
     check(resultOf(replacement.stop())->hasValue(), "second plugin stop failed");

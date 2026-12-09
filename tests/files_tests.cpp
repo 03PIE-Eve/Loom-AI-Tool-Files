@@ -3,10 +3,16 @@
 #include <QColorSpace>
 #include <QCoreApplication>
 #include <QCryptographicHash>
+#include <QDateTime>
 #include <QDir>
 #include <QFile>
 #include <QImage>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QProcess>
+#include <QSet>
 #include <QTemporaryDir>
+#include <algorithm>
 #include <array>
 #include <cstring>
 #include <iostream>
@@ -369,6 +375,180 @@ void mediaTest()
     write(sourcePath, firstPng);
     rejected([&] { previewMedia(root, "picture", 0, {}, active); }, ErrorCode::ConfigConflict);
 }
+
+void queryTest()
+{
+    QTemporaryDir temp;
+    CHECK(temp.isValid());
+    const auto base = temp.filePath("selected");
+    const auto outside = temp.filePath("outside");
+    CHECK(QDir().mkpath(base + "/scope/.git/info") && QDir().mkpath(base + "/scope/src/deep") && QDir().mkdir(outside));
+    const auto root = identify(base, active);
+    const auto scope = base + "/scope/";
+    write(base + "/outer.ts", "Token777\n");
+    write(base + "/.ignore", "*\n");
+    write(outside + "/escape.ts", "Token222\n");
+    write(scope + ".gitignore", "git-drop.tsx\nrestored.tsx\n");
+    write(scope + ".ignore", "local-drop.tsx\nnested-keep.tsx\n!restored.tsx\n");
+    write(scope + ".rgignore", "rg-drop.tsx\n");
+    write(scope + ".git/info/exclude", "info-drop.tsx\n");
+    write(scope + ".git/config.tsx", "Token555\n");
+    write(scope + "src/.ignore", "!nested-keep.tsx\n!rg-drop.tsx\n");
+    for (const auto& name : QStringList{"git-drop.tsx", "local-drop.tsx", "rg-drop.tsx", "info-drop.tsx", "restored.tsx", "nested-keep.tsx"})
+        write(scope + "src/" + name, "Token111\n");
+    write(scope + "src/.shadow.tsx", "Token111\n");
+    write(scope + "src/deep/alt.txt", "Token111\n");
+    write(scope + "src/invalid.tsx", QByteArray::fromHex("ff00"));
+    const auto raw = QByteArray::fromHex("efbbbf") + QStringLiteral("Heading\r\né🌳Token123\r\n\r\n").toUtf8();
+    write(scope + "src/deep/sample.tsx", raw);
+    const auto stamp = [&](const QString& name, qint64 msecs) {
+        QFile file(scope + name);
+        CHECK(file.open(QIODevice::ReadWrite));
+        CHECK(file.setFileTime(QDateTime::fromMSecsSinceEpoch(msecs, Qt::UTC), QFileDevice::FileModificationTime));
+    };
+    constexpr qint64 early = 1111111111000LL;
+    constexpr qint64 later = 1222222222000LL;
+    stamp("src/deep/sample.tsx", early);
+    stamp("src/.shadow.tsx", later);
+    const auto link = scope + "src/redirect";
+    junction(link, outside);
+    const auto hardlink = scope + "src/alias.tsx";
+    CHECK(CreateHardLinkW(reinterpret_cast<const LPCWSTR>(hardlink.utf16()),
+                          reinterpret_cast<const LPCWSTR>(temp.filePath("outside/escape.ts").utf16()), nullptr));
+
+    const WorkspaceQuerySpec glob{WorkspaceQueryKind::Glob, "src/**/*.{ts,tsx}", {}};
+    auto paths = query(root, "scope", glob, active);
+    const auto names = [](const WorkspaceQueryResult& result) {
+        QSet<QString> out;
+        for (const auto& hit : result.paths) out.insert(hit.relativeFile);
+        for (const auto& hit : result.matches) out.insert(hit.match.relativeFile);
+        return out;
+    };
+    CHECK(paths.paths.size() == 9 && paths.matches.isEmpty());
+    CHECK(paths.paths[0].relativeFile == "scope/src/deep/sample.tsx" && paths.paths[0].modifiedUtcMilliseconds == early);
+    CHECK(paths.paths[1].relativeFile == "scope/src/.shadow.tsx" && paths.paths[1].modifiedUtcMilliseconds == later);
+    CHECK((names(query(root, "scope", {WorkspaceQueryKind::Glob, "*.ts", {}}, active)) == QSet<QString>{}));
+    CHECK(query(root, "scope/.git", {WorkspaceQueryKind::Glob, "**/*", {}}, active).paths.isEmpty());
+
+    const WorkspaceQuerySpec regular{WorkspaceQueryKind::Regex, "Token[0-9]+$", {}};
+    auto matches = query(root, "scope", regular, active);
+    CHECK(matches.paths.isEmpty() && matches.skippedFiles == 2 && !matches.truncated);
+    CHECK((names(matches) == QSet<QString>{"scope/src/deep/sample.tsx", "scope/src/deep/alt.txt",
+        "scope/src/restored.tsx", "scope/src/nested-keep.tsx"}));
+    const auto found = std::find_if(matches.matches.cbegin(), matches.matches.cend(), [](const auto& hit) {
+        return hit.match.relativeFile == "scope/src/deep/sample.tsx";
+    });
+    CHECK(found != matches.matches.cend() && found->match.line == 2 && found->column == 3 && found->length == 8);
+    CHECK(found->match.sha256 == QCryptographicHash::hash(raw, QCryptographicHash::Sha256).toHex());
+    const auto zero = query(root, "scope/src/deep", {WorkspaceQueryKind::Regex, "^$", "*.tsx"}, active);
+    CHECK(zero.matches.size() == 1 && zero.matches.front().match.line == 3 && zero.matches.front().column == 0 &&
+          zero.matches.front().length == 0);
+    const auto space = query(root, "scope/src/deep", {WorkspaceQueryKind::Regex, " ", "*.tsx"}, active);
+    CHECK(space.matches.isEmpty());
+    const auto included = query(root, "scope", {WorkspaceQueryKind::Regex, "Token[0-9]+$", "*.{ts,tsx}"}, active);
+    CHECK(included.matches.size() == 8 && names(included).contains("scope/src/.shadow.tsx") &&
+          names(included).contains("scope/src/git-drop.tsx") && !names(included).contains("scope/src/deep/alt.txt"));
+
+    rejected([&] { query(root, "scope", {WorkspaceQueryKind::Regex, "[", {}}, active); }, ErrorCode::InvalidArgument);
+    rejected([&] { query(root, "scope", {WorkspaceQueryKind::Regex, ".", "!*.tsx"}, active); }, ErrorCode::InvalidArgument);
+    rejected([&] { query(root, "scope", {WorkspaceQueryKind::Regex, ".", "*.ts,*.tsx"}, active); }, ErrorCode::InvalidArgument);
+    rejected([&] { query(root, "../outside", glob, active); }, ErrorCode::InvalidArgument);
+    rejected([&] { query(root, "scope/src/redirect", regular, active); });
+    int polls = 0;
+    rejected([&] { query(root, "scope", regular, [&] { return ++polls > 30; }); }, ErrorCode::OperationCancelled);
+    CHECK(RemoveDirectoryW(reinterpret_cast<const LPCWSTR>(link.utf16())));
+
+    CHECK(QDir().mkdir(base + "/partial"));
+    write(base + "/partial/.ignore", "first.tsx\ninvalid\\\nlater.tsx\n");
+    write(base + "/partial/first.tsx", "Token111\n");
+    write(base + "/partial/later.tsx", "Token222\n");
+    write(base + "/partial/kept.tsx", "Token333\n");
+    const auto partial = query(root, "partial", regular, active);
+    CHECK(partial.truncated && partial.matches.size() == 1 && partial.matches.front().match.relativeFile == "partial/kept.tsx");
+
+    CHECK(QDir().mkdir(base + "/bulk"));
+    for (int i = 0; i < 103; ++i) {
+        const auto name = "bulk/" + QString("%1").arg(i, 3, 10, QChar('0')) + ".txt";
+        QFile item(base + '/' + name);
+        CHECK(item.open(QIODevice::WriteOnly));
+        CHECK(item.setFileTime(QDateTime::fromMSecsSinceEpoch(later - i * 1000, Qt::UTC), QFileDevice::FileModificationTime));
+    }
+    const auto capped = query(root, "bulk", {WorkspaceQueryKind::Glob, "*.txt", {}}, active);
+    CHECK(capped.truncated && capped.paths.size() == maxWorkspaceQueryMatches);
+    CHECK(capped.paths.front().relativeFile == "bulk/102.txt" && capped.paths.back().relativeFile == "bulk/003.txt");
+    CHECK(QDir().rename(base, base + "-old") && QDir().mkdir(base));
+    rejected([&] { query(root, {}, glob, active); }, ErrorCode::ConfigConflict);
+}
+
+void queryReferenceTest(const QString& executable)
+{
+    QTemporaryDir temporary;
+    CHECK(temporary.isValid());
+    const auto base = temporary.path();
+    CHECK(QDir().mkpath(base + "/src/deep") && QDir().mkpath(base + "/.git/info"));
+    write(base + "/.git/info/exclude", "ignored.tsx\n");
+    write(base + "/.gitignore", "same.ts\n");
+    write(base + "/.ignore", "!same.ts\n");
+    write(base + "/.rgignore", "same.ts\n");
+    write(base + "/.git/info/config.tsx", "Token333\n");
+    const QStringList paths{"src/deep/main.tsx", "src/.hidden.tsx", "src/same.ts", "src/ignored.tsx", "src/extra.txt"};
+    qint64 times = 1320000000000LL;
+    for (const auto& relative : paths) {
+        const auto file = base + '/' + relative;
+        write(file, QStringLiteral("é🌳Token123\n").toUtf8());
+        QFile stamp(file);
+        CHECK(stamp.open(QIODevice::ReadWrite));
+        CHECK(stamp.setFileTime(QDateTime::fromMSecsSinceEpoch(times, Qt::UTC), QFileDevice::FileModificationTime));
+        times += 3000;
+    }
+    const auto root = identify(base, active);
+    auto ripgrep = [&](const QStringList& arguments) {
+        QProcess process;
+        process.setWorkingDirectory(base);
+        auto env = QProcessEnvironment::systemEnvironment();
+        env.remove("RIPGREP_CONFIG_PATH");
+        process.setProcessEnvironment(env);
+        process.start(executable, arguments + QStringList{"--", "."});
+        if (!process.waitForFinished(10000) || process.exitStatus() != QProcess::NormalExit || process.exitCode() != 0)
+            throw std::runtime_error("ripgrep reference failed: " + process.errorString().toStdString() +
+                                     process.readAllStandardError().toStdString());
+        return QString::fromUtf8(process.readAllStandardOutput()).split('\n', Qt::SkipEmptyParts);
+    };
+    const auto normalized = [](QString path) {
+        path = QDir::fromNativeSeparators(path);
+        return path.startsWith("./") ? path.mid(2) : path;
+    };
+    QStringList globArgs{"--files", "--glob=**/*.{ts,tsx}", "--sort=modified", "--no-ignore", "--hidden"};
+    for (const auto& vcs : QStringList{".git", ".svn", ".hg", ".bzr", ".jj", ".sl"})
+        globArgs << "--glob=!**/" + vcs << "--glob=!**/" + vcs + "/**";
+    auto oraclePaths = ripgrep(globArgs);
+    for (auto& path : oraclePaths) path = normalized(path.trimmed());
+    const auto glob = query(root, {}, {WorkspaceQueryKind::Glob, "**/*.{ts,tsx}", {}}, active);
+    QStringList actualPaths;
+    for (const auto& hit : glob.paths) actualPaths.append(hit.relativeFile);
+    CHECK(actualPaths == oraclePaths && !glob.truncated);
+
+    for (const auto& include : QStringList{QString{}, "*.{ts,tsx}"}) {
+        QStringList grepArgs{"--json", "--regexp=Token[0-9]+$", "--no-ignore-parent", "--no-ignore-global"};
+        if (!include.isEmpty()) grepArgs.append("--glob=" + include);
+        QSet<QString> oracleMatches;
+        for (const auto& event : ripgrep(grepArgs)) {
+            const auto row = QJsonDocument::fromJson(event.toUtf8()).object();
+            if (row.value("type").toString() != "match") continue;
+            const auto match = row.value("data").toObject();
+            const auto first = match.value("submatches").toArray().at(0).toObject();
+            CHECK(first.value("start").toInt() == 6 && first.value("end").toInt() == 14);
+            oracleMatches.insert(normalized(match.value("path").toObject().value("text").toString()));
+        }
+        const auto grep = query(root, {}, {WorkspaceQueryKind::Regex, "Token[0-9]+$", include}, active);
+        QSet<QString> actualMatches;
+        for (const auto& hit : grep.matches) {
+            CHECK(hit.match.line == 1 && hit.column == 3 && hit.length == 8);
+            actualMatches.insert(hit.match.relativeFile);
+        }
+        CHECK(!oracleMatches.isEmpty() && actualMatches == oracleMatches && !grep.truncated);
+    }
+}
 }
 
 int main(int argc, char** argv)
@@ -377,6 +557,11 @@ int main(int argc, char** argv)
     try {
         if (argc == 2 && std::string_view(argv[1]) == "review") reviewTest();
         else if (argc == 2 && std::string_view(argv[1]) == "media") mediaTest();
+        else if (argc == 2 && std::string_view(argv[1]) == "query") {
+            queryTest();
+            const auto oracle = qEnvironmentVariable("LOOM_AI_RG_REFERENCE");
+            if (!oracle.isEmpty()) queryReferenceTest(oracle);
+        }
         else { test(); searchTest(); }
     }
     catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }

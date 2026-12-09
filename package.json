@@ -4,5 +4,5 @@
   "name": "Loom AI Workspace Files",
   "publisher": "Loom AI",
   "categories": ["Workspace"],
-  "description": "Browse and search a selected workspace and preview version-checked text, images and PDF pages."
+  "description": "Browse a selected workspace, find paths and text, and preview version-checked files."
 }

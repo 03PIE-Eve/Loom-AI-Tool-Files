@@ -11,7 +11,7 @@ namespace pr = plugin_runtime;
 using namespace loom_ai::ports;
 
 class FileService final : public WorkspaceFilesPort, public WorkspaceSearchPort, public WorkspaceReviewPort,
-                          public WorkspaceMediaPort {
+                          public WorkspaceMediaPort, public WorkspaceQueryPort {
 public:
     FileService()
     {
@@ -54,6 +54,15 @@ public:
         return enqueue(cancel, std::move(out),
             [root = std::move(root), directory = std::move(directory), query = std::move(query)](const files::Cancelled& stop) {
                 return files::search(root, directory, query, stop);
+            });
+    }
+
+    Task query(WorkspaceRoot root, QString directory, WorkspaceQuerySpec spec, pr::CancellationToken cancel,
+               std::shared_ptr<WorkspaceQueryResult> out) override
+    {
+        return enqueue(cancel, std::move(out),
+            [root = std::move(root), directory = std::move(directory), spec = std::move(spec)](const files::Cancelled& stop) {
+                return files::query(root, directory, spec, stop);
             });
     }
 
@@ -175,11 +184,14 @@ plugin_runtime::Task<void> activateFiles(pr::Context root)
         const auto review = context.provide<WorkspaceReviewPort>({workspaceReviewKey}, service);
         if (!review.hasValue()) return pr::failedTask(review.error());
         const auto media = context.provide<WorkspaceMediaPort>({workspaceMediaKey}, service);
-        return media.hasValue() ? effect.value().ready() : pr::failedTask(media.error());
+        if (!media.hasValue()) return pr::failedTask(media.error());
+        const auto query = context.provide<WorkspaceQueryPort>({workspaceQueryKey}, service);
+        return query.hasValue() ? effect.value().ready() : pr::failedTask(query.error());
     }, {}, {pr::ServiceOutput::of<WorkspaceFilesPort>({workspaceFilesKey}),
             pr::ServiceOutput::of<WorkspaceSearchPort>({workspaceSearchKey}),
             pr::ServiceOutput::of<WorkspaceReviewPort>({workspaceReviewKey}),
-            pr::ServiceOutput::of<WorkspaceMediaPort>({workspaceMediaKey})});
+            pr::ServiceOutput::of<WorkspaceMediaPort>({workspaceMediaKey}),
+            pr::ServiceOutput::of<WorkspaceQueryPort>({workspaceQueryKey})});
     const auto child = root.inject(publisher);
     return child.hasValue() ? pr::completedTask() : pr::failedTask(child.error());
 }

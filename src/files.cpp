@@ -1,5 +1,6 @@
 #include "files.hpp"
 #include "media_preview.hpp"
+#include "query_matcher.hpp"
 #include <QCryptographicHash>
 #include <QTextCodec>
 #include <algorithm>
@@ -25,6 +26,8 @@ constexpr int searchEntryLimit = 5000;
 constexpr qint64 searchByteLimit = 32 * 1024 * 1024;
 constexpr int searchDepthLimit = 32;
 constexpr int searchMatchLimit = 100;
+constexpr int ignoreFileLimit = 64 * 1024;
+constexpr int ignoreBudget = 1024 * 1024;
 constexpr int reviewEntryLimit = 512;
 constexpr qint64 reviewByteLimit = 8 * 1024 * 1024;
 constexpr qint64 reviewFileLimit = 256 * 1024;
@@ -146,6 +149,7 @@ DWORD accessFor(bool directory, bool listDirectory)
 }
 
 struct Chain {
+    enum class Access { Content, Optional, Metadata };
     std::vector<Handle> handles;
     QString physical;
 
@@ -155,18 +159,19 @@ struct Chain {
         handles.pop_back();
         physical = std::move(parent);
     }
-    template<class F> void within(const QString& name, bool directory, F visit)
+    template<class F> bool within(const QString& name, bool directory, F visit, Access access = Access::Content)
     {
         auto parent = physical;
-        child(name, directory, directory);
+        if (!child(name, directory, directory, access)) return false;
         struct Restore {
             Chain& chain;
             QString parent;
             ~Restore() { chain.leave(std::move(parent)); }
         } restore{*this, std::move(parent)};
         visit();
+        return true;
     }
-    void child(const QString& name, bool directory, bool listDirectory)
+    bool child(const QString& name, bool directory, bool listDirectory, Access access = Access::Content)
     {
         UNICODE_STRING component{};
         component.Buffer = const_cast<PWSTR>(reinterpret_cast<const WCHAR*>(name.utf16()));
@@ -175,10 +180,23 @@ struct Chain {
         InitializeObjectAttributes(&attributes, &component, OBJ_CASE_INSENSITIVE, last(), nullptr);
         IO_STATUS_BLOCK io{};
         HANDLE raw = INVALID_HANDLE_VALUE;
-        const auto status = NtOpenFile(&raw, accessFor(directory, listDirectory), &attributes, &io,
+        const auto rights = access == Access::Metadata ? FILE_READ_ATTRIBUTES | SYNCHRONIZE : accessFor(directory, listDirectory);
+        const auto status = NtOpenFile(&raw, rights, &attributes, &io,
             directory ? FILE_SHARE_READ | FILE_SHARE_WRITE : FILE_SHARE_READ,
             FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT | (directory ? FILE_DIRECTORY_FILE : FILE_NON_DIRECTORY_FILE));
-        if (!NT_SUCCESS(status)) fail(ErrorCode::ConfigIo, "Cannot open workspace entry");
+        if (!NT_SUCCESS(status)) {
+            if (access == Access::Optional) {
+                switch (static_cast<ULONG>(status)) {
+                case 0xC000000F: // STATUS_NO_SUCH_FILE
+                case 0xC0000034: // STATUS_OBJECT_NAME_NOT_FOUND
+                case 0xC000003A: // STATUS_OBJECT_PATH_NOT_FOUND
+                case 0xC00000BA: // STATUS_FILE_IS_A_DIRECTORY
+                case 0xC0000103: // STATUS_NOT_A_DIRECTORY
+                    return false;
+                }
+            }
+            fail(ErrorCode::ConfigIo, "Cannot open workspace entry");
+        }
         Handle file(raw);
         verifyType(raw, directory);
         const auto location = physicalPath(raw);
@@ -188,6 +206,7 @@ struct Chain {
             fail(ErrorCode::ConfigConflict, "Workspace entry resolved outside its parent");
         handles.push_back(std::move(file));
         physical = location;
+        return true;
     }
 };
 
@@ -251,7 +270,7 @@ template<class F> void entries(HANDLE directory, const Cancelled& cancelled, F v
                 fail(ErrorCode::ConfigIo, "Invalid directory entry");
             const auto name = QString::fromWCharArray(entry.FileName, int(entry.FileNameLength / sizeof(WCHAR)));
             const bool available = safeName(name) && !(entry.FileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE));
-            if (!visit(name, bool(entry.FileAttributes & FILE_ATTRIBUTE_DIRECTORY), available)) return;
+            if (!visit(name, bool(entry.FileAttributes & FILE_ATTRIBUTE_DIRECTORY), available, entry.FileAttributes)) return;
             if (!entry.NextEntryOffset) break;
             offset += entry.NextEntryOffset;
         }
@@ -303,17 +322,175 @@ std::optional<DecodedText> readHandle(HANDLE file, const QByteArray& expected, c
     return DecodedText{std::move(source->bytes), std::move(source->sha), std::move(text)};
 }
 
+using query_matching::IgnoreRules;
+using query_matching::Matcher;
+using query_matching::PathDecision;
+
+bool vcsMetadata(const QString& name)
+{
+    static const QStringList names{".git", ".svn", ".hg", ".bzr", ".jj", ".sl"};
+    return names.contains(name, Qt::CaseInsensitive);
+}
+
+QString joinRelative(const QString& prefix, const QString& name)
+{
+    return prefix.isEmpty() ? name : prefix + '/' + name;
+}
+
+struct IgnoreLayer {
+    const IgnoreLayer* parent = nullptr;
+    // Highest-priority rule types come first. The last two originate in Git.
+    std::array<std::optional<IgnoreRules>, 4> rules;
+    bool gitRoot = false;
+
+    bool insideGit() const { return gitRoot || (parent && parent->insideGit()); }
+
+    PathDecision path(const QByteArray& relative, bool directory) const
+    {
+        for (std::size_t index = 0; index < rules.size(); ++index) {
+            for (auto* layer = this; layer; layer = layer->parent) {
+                if (const auto& rule = layer->rules[index]) {
+                    const auto decision = rule->path(relative, directory);
+                    if (decision != PathDecision::None) return decision;
+                }
+                if (index >= 2 && layer->gitRoot) break;
+            }
+        }
+        return PathDecision::None;
+    }
+};
+
+QString excerpt(QStringView line, qsizetype start)
+{
+    auto left = std::max<qsizetype>(0, start - 60);
+    auto right = std::min(left + 240, line.size());
+    if (left > 0 && line.at(left).isLowSurrogate()) ++left;
+    if (right < line.size() && line.at(right).isLowSurrogate()) --right;
+    return line.mid(left, right - left).toString();
+}
+
+std::pair<int, int> utf16Range(const QByteArray& line, query_matching::ByteMatch match)
+{
+    if (match.start > match.end || match.end > static_cast<std::size_t>(line.size()))
+        fail(ErrorCode::AbiProtocol, "Workspace regex returned an invalid byte range");
+    // A byte-mode expression may match part of a UTF-8 scalar. Highlight the
+    // containing scalar in the UTF-16 preview, or anchor a zero-width match at its start.
+    int start = int(match.start), end = int(match.end);
+    const auto continuation = [&](int at) { return at < line.size() && (static_cast<unsigned char>(line.at(at)) & 0xC0) == 0x80; };
+    while (start > 0 && continuation(start)) --start;
+    if (match.start == match.end) end = start;
+    else while (continuation(end)) ++end;
+    auto* utf8 = QTextCodec::codecForName("UTF-8");
+    QTextCodec::ConverterState fromStart(QTextCodec::IgnoreHeader), fromMatch(QTextCodec::IgnoreHeader);
+    return {utf8->toUnicode(line.constData(), start, &fromStart).size(),
+            utf8->toUnicode(line.constData() + start, end - start, &fromMatch).size()};
+}
+
+bool modifiedFirst(const WorkspacePathMatch& a, const WorkspacePathMatch& b)
+{
+    return a.modifiedUtcMilliseconds == b.modifiedUtcMilliseconds ? a.relativeFile < b.relativeFile :
+        a.modifiedUtcMilliseconds < b.modifiedUtcMilliseconds;
+}
+
 struct Search {
-    const QString& query;
+    Search(const QString& query, const Cancelled& cancelled) : query(query), cancelled(cancelled) {}
+    Search(const WorkspaceQuerySpec& spec, const Cancelled& cancelled)
+        : query(spec.pattern), cancelled(cancelled), pattern(spec), kind(spec.kind) {}
+
+    QString query;
     const Cancelled& cancelled;
     WorkspaceMatches output;
+    WorkspaceQueryResult advanced;
+    std::optional<Matcher> pattern;
+    WorkspaceQueryKind kind = WorkspaceQueryKind::Glob;
     int remainingEntries = searchEntryLimit;
     qint64 remainingBytes = searchByteLimit;
+    qint64 remainingRules = ignoreBudget;
     bool limitReached = false;
+
+    bool regex() const { return pattern && kind == WorkspaceQueryKind::Regex; }
+    bool glob() const { return pattern && kind == WorkspaceQueryKind::Glob; }
+
+    void truncated()
+    {
+        if (pattern) advanced.truncated = true;
+        else output.truncated = true;
+    }
 
     void stopAtLimit()
     {
-        output.truncated = limitReached = true;
+        limitReached = true;
+        truncated();
+    }
+
+    void pathHit(HANDLE file, const QString& path)
+    {
+        FILE_BASIC_INFO info{};
+        if (!GetFileInformationByHandleEx(file, FileBasicInfo, &info, sizeof(info)) || info.LastWriteTime.QuadPart < 0)
+            fail(ErrorCode::ConfigIo, "Cannot determine workspace file modification time");
+        constexpr qint64 unixEpochInMilliseconds = 11644473600000LL;
+        WorkspacePathMatch hit{path, info.LastWriteTime.QuadPart / 10000 - unixEpochInMilliseconds};
+        if (advanced.paths.size() < maxWorkspaceQueryMatches) {
+            advanced.paths.append(std::move(hit));
+        } else {
+            truncated();
+            auto last = std::max_element(advanced.paths.begin(), advanced.paths.end(), modifiedFirst);
+            if (modifiedFirst(hit, *last)) *last = std::move(hit);
+        }
+    }
+
+    std::optional<IgnoreRules> ignoreFile(Chain& chain, const QString& name, const QByteArray& directory)
+    {
+        std::optional<IgnoreRules> out;
+        try {
+            chain.within(name, false, [&] {
+                const auto source = readHandle(chain.last(), {}, cancelled, remainingRules, ignoreFileLimit);
+                if (!source) { truncated(); return; }
+                out.emplace(directory, source->text.toUtf8());
+                if (out->hasInvalidRules()) truncated();
+            }, Chain::Access::Optional);
+        } catch (const pr::ErrorInfo& error) {
+            if (error.code == ErrorCode::OperationCancelled) throw;
+            truncated();
+        }
+        return out;
+    }
+
+    IgnoreLayer ignoreLayer(Chain& chain, const QString& relative, const IgnoreLayer* parent)
+    {
+        IgnoreLayer layer;
+        layer.parent = parent;
+        const auto directory = relative.toUtf8();
+        try {
+            layer.gitRoot = chain.within(".git", true, [&] {
+                layer.gitRoot = true;
+                chain.within("info", true, [&] {
+                    layer.rules[3] = ignoreFile(chain, "exclude", directory);
+                }, Chain::Access::Optional);
+            }, Chain::Access::Optional);
+            if (!layer.gitRoot) layer.gitRoot = chain.within(".git", false, [] {}, Chain::Access::Optional);
+        } catch (const pr::ErrorInfo& error) {
+            if (error.code == ErrorCode::OperationCancelled) throw;
+            truncated();
+        }
+        checkpoint(cancelled);
+        layer.rules[0] = ignoreFile(chain, ".rgignore", directory);
+        layer.rules[1] = ignoreFile(chain, ".ignore", directory);
+        if (layer.insideGit()) layer.rules[2] = ignoreFile(chain, ".gitignore", directory);
+        return layer;
+    }
+
+    bool accepts(const QString& name, const QString& path, bool directory, DWORD attributes, const IgnoreLayer& rules) const
+    {
+        if (!pattern) return true;
+        if (glob() && vcsMetadata(name)) return false;
+        const auto relative = path.toUtf8();
+        const auto overrideDecision = pattern->path(relative, directory);
+        if (overrideDecision != PathDecision::None) return overrideDecision == PathDecision::Include;
+        if (glob()) return directory || query.startsWith('!');
+        const auto decision = rules.path(relative, directory);
+        if (decision != PathDecision::None) return decision == PathDecision::Include;
+        return !name.startsWith('.') && !(attributes & FILE_ATTRIBUTE_HIDDEN);
     }
 
     void matchFile(Chain& chain, const QString& path)
@@ -328,35 +505,44 @@ struct Search {
             const auto end = newline < 0 ? text.size() : newline;
             auto current = text.mid(start, end - start);
             if (current.endsWith(QChar('\r'))) current.chop(1);
-            const auto at = current.indexOf(query, 0, Qt::CaseInsensitive);
-            if (at >= 0) {
-                if (output.matches.size() == searchMatchLimit) { stopAtLimit(); return; }
-                auto left = std::max<qsizetype>(0, at - 60);
-                auto right = std::min(left + 240, current.size());
-                if (left > 0 && current.at(left).isLowSurrogate()) ++left;
-                if (right < current.size() && current.at(right).isLowSurrogate()) --right;
-                output.matches.append({path, line, current.mid(left, right - left).toString(), file->sha});
+            if (regex()) {
+                const auto encoded = current.toString().toUtf8();
+                if (const auto match = pattern->firstMatch(encoded)) {
+                    if (advanced.matches.size() == maxWorkspaceQueryMatches) { stopAtLimit(); return; }
+                    const auto range = utf16Range(encoded, *match);
+                    advanced.matches.append({{path, line, excerpt(current, range.first), file->sha}, range.first, range.second});
+                }
+            } else {
+                const auto at = current.indexOf(query, 0, Qt::CaseInsensitive);
+                if (at >= 0) {
+                    if (output.matches.size() == searchMatchLimit) { stopAtLimit(); return; }
+                    output.matches.append({path, line, excerpt(current, at), file->sha});
+                }
             }
             start = int(end + 1);
         }
     }
 
-    void visit(Chain& chain, const QString& relative, int depth)
+    void visit(Chain& chain, const QString& prefix, const QString& relative, int depth, const IgnoreLayer* parent = nullptr)
     {
-        entries(chain.last(), cancelled, [&](const QString& name, bool directory, bool available) {
+        const auto rules = regex() ? ignoreLayer(chain, relative, parent) : IgnoreLayer{};
+        entries(chain.last(), cancelled, [&](const QString& name, bool directory, bool available, DWORD attributes) {
             if (!remainingEntries) { stopAtLimit(); return false; }
             --remainingEntries;
             if (!available) return true;
-            if (directory && depth == searchDepthLimit) { output.truncated = true; return true; }
-            const auto path = relative.isEmpty() ? name : relative + '/' + name;
+            const auto path = joinRelative(relative, name);
+            if (!accepts(name, path, directory, attributes, rules)) return true;
+            if (directory && depth == searchDepthLimit) { truncated(); return true; }
             try {
                 chain.within(name, directory, [&] {
-                    if (directory) visit(chain, path, depth + 1);
-                    else matchFile(chain, path);
-                });
+                    if (directory) visit(chain, prefix, path, depth + 1, &rules);
+                    else if (glob()) pathHit(chain.last(), joinRelative(prefix, path));
+                    else matchFile(chain, joinRelative(prefix, path));
+                }, !directory && glob() ? Chain::Access::Metadata : Chain::Access::Content);
             } catch (const pr::ErrorInfo& error) {
                 if (error.code == ErrorCode::OperationCancelled) throw;
-                if (directory) output.truncated = true;
+                if (directory) truncated();
+                else if (pattern) ++advanced.skippedFiles;
                 else ++output.skippedFiles;
             }
             return !limitReached;
@@ -372,7 +558,7 @@ struct Capture {
 
     void visit(Chain& chain, const QString& relative, int depth)
     {
-        entries(chain.last(), cancelled, [&](const QString& name, bool directory, bool available) {
+        entries(chain.last(), cancelled, [&](const QString& name, bool directory, bool available, DWORD) {
             if (!remainingEntries) { snapshot.incomplete = true; return false; }
             --remainingEntries;
             if (!safeName(name) || name.compare(QStringLiteral(".git"), Qt::CaseInsensitive) == 0) return true;
@@ -416,7 +602,7 @@ WorkspaceListing list(const WorkspaceRoot& root, const QString& relative, const 
 {
     const auto chain = selected(root, relative, true, cancelled);
     WorkspaceListing output;
-    entries(chain.last(), cancelled, [&](const QString& name, bool directory, bool available) {
+    entries(chain.last(), cancelled, [&](const QString& name, bool directory, bool available, DWORD) {
         if (!available) return true;
         if (output.entries.size() == entryLimit) { output.truncated = true; return false; }
         output.entries.append({name, directory});
@@ -444,9 +630,32 @@ WorkspaceMatches search(const WorkspaceRoot& root, const QString& relative, cons
         fail(ErrorCode::InvalidArgument, "Enter one text query of up to 160 characters");
     auto chain = selected(root, relative, true, cancelled);
     Search search{query, cancelled};
-    search.visit(chain, relative, 0);
+    search.visit(chain, relative, {}, 0);
     checkpoint(cancelled);
     return std::move(search.output);
+}
+
+WorkspaceQueryResult query(const WorkspaceRoot& root, const QString& relative, const WorkspaceQuerySpec& spec, const Cancelled& cancelled)
+{
+    const auto valid = [](const QString& value) {
+        return !value.isEmpty() && value.size() <= maxWorkspaceQueryPattern && !value.contains('\r') &&
+            !value.contains('\n') && !value.contains(QChar::Null);
+    };
+    if ((spec.kind != WorkspaceQueryKind::Glob && spec.kind != WorkspaceQueryKind::Regex) || !valid(spec.pattern) ||
+        (spec.kind == WorkspaceQueryKind::Glob && spec.pattern.trimmed().isEmpty()) ||
+        (!spec.include.isEmpty() && (spec.kind == WorkspaceQueryKind::Glob || !valid(spec.include) || spec.include.trimmed().isEmpty())))
+        fail(ErrorCode::InvalidArgument, "Invalid workspace query or include pattern");
+    auto chain = selected(root, relative, true, cancelled);
+    Search search(spec, cancelled);
+    if (spec.kind == WorkspaceQueryKind::Glob) {
+        const auto parts = root.path.split('/') + relativePath(relative, true);
+        if (std::any_of(parts.cbegin(), parts.cend(), vcsMetadata)) return {};
+    }
+    search.visit(chain, relative, {}, 0);
+    checkpoint(cancelled);
+    if (spec.kind == WorkspaceQueryKind::Glob)
+        std::sort(search.advanced.paths.begin(), search.advanced.paths.end(), modifiedFirst);
+    return std::move(search.advanced);
 }
 
 WorkspaceReviewSnapshot capture(const WorkspaceRoot& root, const QString& relative, const Cancelled& cancelled)

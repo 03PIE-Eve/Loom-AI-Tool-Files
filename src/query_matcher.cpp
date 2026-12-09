@@ -7,6 +7,7 @@ void* loom_workspace_matcher_create(std::uint32_t, const char*, std::size_t, con
 void* loom_workspace_ignore_create(const char*, std::size_t, const char*, std::size_t, char*, std::size_t);
 void loom_workspace_matcher_drop(void*);
 void loom_workspace_ignore_drop(void*);
+std::uint8_t loom_workspace_ignore_has_invalid_rules(const void*);
 int loom_workspace_matcher_path(const void*, const char*, std::size_t, std::uint8_t);
 int loom_workspace_ignore_path(const void*, const char*, std::size_t, std::uint8_t);
 int loom_workspace_matcher_first(const void*, const char*, std::size_t, std::size_t*, std::size_t*);
@@ -67,6 +68,11 @@ IgnoreRules::IgnoreRules(const QByteArray& directoryUtf8, const QByteArray& rule
 PathDecision IgnoreRules::path(const QByteArray& relativeUtf8, bool directory) const
 {
     return decision(loom_workspace_ignore_path(handle_.get(), relativeUtf8.constData(), std::size_t(relativeUtf8.size()), directory));
+}
+
+bool IgnoreRules::hasInvalidRules() const
+{
+    return loom_workspace_ignore_has_invalid_rules(handle_.get()) != 0;
 }
 
 } // namespace files::query_matching

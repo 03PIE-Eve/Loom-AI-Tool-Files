@@ -68,6 +68,10 @@ void ignores()
     check(level.path("docs/generated.md", false) == PathDecision::Exclude &&
           level.path("docs/sub/generated.md", false) == PathDecision::None &&
           level.path("docs/sub/local.tmp", false) == PathDecision::Include, "Ignore matcher lost its directory anchor");
+    const IgnoreRules partial({}, "private.txt\ninvalid\\\n!public.tmp\n");
+    check(partial.hasInvalidRules() && !root.hasInvalidRules() &&
+          partial.path("private.txt", false) == PathDecision::Exclude &&
+          partial.path("public.tmp", false) == PathDecision::Include, "Invalid ignore rule discarded valid exclusions or exceptions");
     invalid([] { IgnoreRules oversized({}, QByteArray(65537, 'a')); });
 }
 } // namespace

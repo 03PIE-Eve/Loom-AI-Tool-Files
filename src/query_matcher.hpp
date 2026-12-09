@@ -29,6 +29,7 @@ class IgnoreRules {
 public:
     IgnoreRules(const QByteArray& directoryUtf8, const QByteArray& rulesUtf8);
     PathDecision path(const QByteArray& relativeUtf8, bool directory) const;
+    bool hasInvalidRules() const;
 
 private:
     std::unique_ptr<void, void (*)(void*)> handle_;

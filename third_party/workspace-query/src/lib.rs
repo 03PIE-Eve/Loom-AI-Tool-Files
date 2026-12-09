@@ -23,7 +23,10 @@ pub struct QueryMatcher {
     regex: Option<RegexMatcher>,
 }
 
-pub struct QueryIgnore(Gitignore);
+pub struct QueryIgnore {
+    rules: Gitignore,
+    has_invalid_rules: bool,
+}
 
 fn compiled_glob(pattern: &str) -> Result<Override, String> {
     let mut builder = OverrideBuilder::new(".");
@@ -98,20 +101,22 @@ fn build_ignore(directory: &str, text: &str) -> Result<QueryIgnore, String> {
     // Match ripgrep's handling of a UTF-8 BOM in an ignore file.
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut rules = 0;
-    for (index, line) in text.lines().enumerate() {
+    let mut has_invalid_rules = false;
+    for line in text.lines() {
         if !line.starts_with('#') && !line.trim().is_empty() {
             rules += 1;
             if rules > MAX_RULES {
                 return Err("Ignore file contains more than 512 rules.".into());
             }
         }
-        builder
-            .add_line(None, line)
-            .map_err(|error| format!("Ignore rule on line {}: {error}", index + 1))?;
+        has_invalid_rules |= builder.add_line(None, line).is_err();
     }
     builder
         .build()
-        .map(QueryIgnore)
+        .map(|rules| QueryIgnore {
+            rules,
+            has_invalid_rules,
+        })
         .map_err(|error| error.to_string())
 }
 
@@ -210,6 +215,11 @@ unsafe extern "C" fn loom_workspace_ignore_drop(matcher: *mut QueryIgnore) {
     }
 }
 
+#[unsafe(no_mangle)]
+unsafe extern "C" fn loom_workspace_ignore_has_invalid_rules(matcher: *const QueryIgnore) -> u8 {
+    u8::from(unsafe { matcher.as_ref() }.is_some_and(|matcher| matcher.has_invalid_rules))
+}
+
 fn match_path(path: *const u8, size: usize, decide: impl FnOnce(&Path) -> i32) -> i32 {
     catch_unwind(AssertUnwindSafe(|| {
         unsafe { utf8(path, size, MAX_PATH_BYTES) }
@@ -245,7 +255,7 @@ unsafe extern "C" fn loom_workspace_ignore_path(
         return INVALID;
     };
     match_path(path, size, |path| {
-        decision(matcher.0.matched(path, directory != 0))
+        decision(matcher.rules.matched(path, directory != 0))
     })
 }
 

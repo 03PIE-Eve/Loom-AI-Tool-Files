@@ -1,5 +1,6 @@
 ﻿#include "service.hpp"
 #include <loom_ai/workspace_files.hpp>
+#include <loom_ai/workspace_media.hpp>
 #include <loom_ai/workspace_search.hpp>
 #include <loom_ai/workspace_review.hpp>
 #include <plugin_runtime/kernel.hpp>
@@ -8,6 +9,7 @@
 #include <QCryptographicHash>
 #include <QElapsedTimer>
 #include <QFile>
+#include <QImage>
 #include <QTemporaryDir>
 #include <QThread>
 #include <cstdio>
@@ -145,6 +147,26 @@ void scenario()
     check(results->matches.size() == 1 && results->matches.front().relativeFile == "notes.md" &&
           results->matches.front().line == 1 && results->matches.front().excerpt == QString::fromUtf8(bytes).trimmed(),
           "search did not return the verified first line");
+    const auto media = kernel.services().find<WorkspaceMediaPort>({workspaceMediaKey}).value();
+    const auto imagePath = folder.filePath("picture.png");
+    QImage expectedImage(14, 9, QImage::Format_RGB32);
+    expectedImage.fill(QColor(10, 80, 170));
+    check(expectedImage.save(imagePath, "png"), "cannot write image fixture");
+    const auto image = std::make_shared<WorkspaceMediaPreview>();
+    const auto render = [&](QByteArray sha, pr::CancellationToken cancel, std::shared_ptr<WorkspaceMediaPreview> output) {
+        return media.invoke([root, sha, cancel, output](auto& port) { return port.render(root, "picture.png", 0, sha, cancel, output); });
+    };
+    check(resultOf(render({}, {}, image))->hasValue(), "media preview did not settle");
+    const auto raster = QImage::fromData(image->png, "png");
+    check(image->mediaType == "image/png" && image->page == 0 && image->pageCount == 1 &&
+          image->sha256.size() == 64 && raster.size() == expectedImage.size() &&
+          raster.pixelColor(7, 4) == expectedImage.pixelColor(7, 4), "media service returned incorrect pixels or identity");
+    expectedImage.fill(QColor(105, 4, 14));
+    check(expectedImage.save(imagePath, "png"), "cannot modify image fixture");
+    const auto changedOutput = std::make_shared<WorkspaceMediaPreview>();
+    const auto changed = resultOf(render(image->sha256, {}, changedOutput));
+    check(!changed->hasValue() && changed->error().code == pr::ErrorCode::ConfigConflict &&
+          changedOutput->png.isEmpty(), "stale media request published output");
     auto out = std::make_shared<WorkspaceText>();
     const auto read = [&] { return binding.invoke([&](auto& port) { return port.readText(root, "notes.md", {}, {}, out); }); };
     {
@@ -152,14 +174,19 @@ void scenario()
         auto first = read();
         gate.awaitReader();
         pr::CancellationSource cancel;
-        const auto queued = search.invoke([&](auto& port) { return port.search(root, {}, "notes", cancel.token(), results); });
-        check(!queued.isReady() && !first.isReady(), "queued request was not admitted behind the active read");
+        const auto queued = render({}, cancel.token(), changedOutput);
+        const auto queuedSearch = search.invoke([&](auto& port) { return port.search(root, {}, "notes", cancel.token(), results); });
+        check(!queued.isReady() && !queuedSearch.isReady() && !first.isReady(),
+              "queued requests were not admitted behind the active read");
         cancel.requestCancel();
         gate.release();
         check(resultOf(first)->hasValue() && out->utf8 == bytes, "queued cancellation affected the active read");
         const auto rejected = resultOf(queued);
-        check(!rejected->hasValue() && rejected->error().code == pr::ErrorCode::OperationCancelled && results->matches.size() == 1,
-              "cancelled queued request published output");
+        check(!rejected->hasValue() && rejected->error().code == pr::ErrorCode::OperationCancelled && changedOutput->png.isEmpty(),
+              "cancelled queued media request published output");
+        const auto rejectedSearch = resultOf(queuedSearch);
+        check(!rejectedSearch->hasValue() && rejectedSearch->error().code == pr::ErrorCode::OperationCancelled &&
+              results->matches.size() == 1, "cancelled queued search request published output");
     }
     {
         ReadGate gate(path);
@@ -170,6 +197,7 @@ void scenario()
         auto queued = binding.invoke([&](auto& port) { return port.readText(root, "notes.md", {}, {}, queuedOut); });
         auto stopped = instance.stop();
         waitFor([&] { return !kernel.services().find<WorkspaceFilesPort>({workspaceFilesKey}).hasValue(); }, "retiring service still available");
+        check(!kernel.services().find<WorkspaceMediaPort>({workspaceMediaKey}).hasValue(), "retiring media service still available");
         check(!stopped.isReady() && !inFlight.isReady(), "retirement passed outstanding native IO");
         gate.release();
         check(resultOf(stopped)->hasValue(), "plugin did not drain");
@@ -184,6 +212,8 @@ void scenario()
     check(resultOf(replacement.whenActiveAfter())->hasValue(), "second activation failed");
     const auto next = findFiles(kernel);
     check(!resultOf(read())->hasValue(), "old binding acquired the replacement");
+    check(!resultOf(render({}, {}, changedOutput))->hasValue(), "old media binding acquired the replacement");
+    check(QFile::remove(imagePath), "cannot remove image fixture");
     check(exercise(next, folder.path(), bytes).identity == root.identity, "restarted plugin lost on-disk root identity");
     check(resultOf(replacement.stop())->hasValue(), "second plugin stop failed");
     const auto closed = resultOf(kernel.close());

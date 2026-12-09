@@ -1,4 +1,5 @@
 #include "files.hpp"
+#include "media_preview.hpp"
 #include <QCryptographicHash>
 #include <QTextCodec>
 #include <algorithm>
@@ -27,6 +28,7 @@ constexpr int searchMatchLimit = 100;
 constexpr int reviewEntryLimit = 512;
 constexpr qint64 reviewByteLimit = 8 * 1024 * 1024;
 constexpr qint64 reviewFileLimit = 256 * 1024;
+constexpr qint64 mediaFileLimit = 16 * 1024 * 1024;
 
 [[noreturn]] void fail(ErrorCode code, const char* reason) { throw pr::makeError(code, reason); }
 void checkpoint(const Cancelled& cancelled)
@@ -256,17 +258,16 @@ template<class F> void entries(HANDLE directory, const Cancelled& cancelled, F v
     }
 }
 
-struct DecodedText {
+struct FileBytes {
     QByteArray bytes, sha;
-    QString text;
 };
 
-std::optional<DecodedText> readHandle(HANDLE file, const QByteArray& expected, const Cancelled& cancelled,
-                                      qint64& budget, qint64 maxFile = textLimit)
+std::optional<FileBytes> readBytes(HANDLE file, const QByteArray& expected, const Cancelled& cancelled,
+                                   qint64& budget, qint64 maxFile)
 {
     LARGE_INTEGER size{};
     if (!GetFileSizeEx(file, &size)) fail(ErrorCode::ConfigIo, "Cannot determine workspace file size");
-    if (size.QuadPart < 0 || size.QuadPart > maxFile) fail(ErrorCode::InvalidArgument, "File exceeds the text size limit");
+    if (size.QuadPart < 0 || size.QuadPart > maxFile) fail(ErrorCode::InvalidArgument, "File exceeds the preview size limit");
     if (size.QuadPart > budget) return {};
     budget -= size.QuadPart;
     QByteArray bytes(int(size.QuadPart), Qt::Uninitialized);
@@ -275,18 +276,31 @@ std::optional<DecodedText> readHandle(HANDLE file, const QByteArray& expected, c
         DWORD count = 0;
         const auto chunk = DWORD(std::min(64 * 1024, bytes.size() - offset));
         if (!ReadFile(file, bytes.data() + offset, chunk, &count, nullptr) || !count)
-            fail(ErrorCode::ConfigIo, "Cannot read workspace text");
+            fail(ErrorCode::ConfigIo, "Cannot read workspace file");
         offset += int(count);
     }
     checkpoint(cancelled);
     auto sha = QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex();
     if (!expected.isEmpty() && expected != sha) fail(ErrorCode::ConfigConflict, "Workspace file content changed");
+    return FileBytes{std::move(bytes), std::move(sha)};
+}
+
+struct DecodedText {
+    QByteArray bytes, sha;
+    QString text;
+};
+
+std::optional<DecodedText> readHandle(HANDLE file, const QByteArray& expected, const Cancelled& cancelled,
+                                      qint64& budget, qint64 maxFile = textLimit)
+{
+    auto source = readBytes(file, expected, cancelled, budget, maxFile);
+    if (!source) return {};
     QTextCodec::ConverterState state;
-    auto text = QTextCodec::codecForName("UTF-8")->toUnicode(bytes.constData(), bytes.size(), &state);
+    auto text = QTextCodec::codecForName("UTF-8")->toUnicode(source->bytes.constData(), source->bytes.size(), &state);
     if (state.invalidChars || state.remainingChars || text.contains(QChar::Null))
         fail(ErrorCode::InvalidArgument, "Workspace file is not UTF-8 text");
     checkpoint(cancelled);
-    return DecodedText{std::move(bytes), std::move(sha), std::move(text)};
+    return DecodedText{std::move(source->bytes), std::move(source->sha), std::move(text)};
 }
 
 struct Search {
@@ -446,5 +460,22 @@ WorkspaceReviewSnapshot capture(const WorkspaceRoot& root, const QString& relati
     review.visit(chain, relative, 0);
     checkpoint(cancelled);
     return std::move(review.snapshot);
+}
+
+WorkspaceMediaPreview previewMedia(const WorkspaceRoot& root, const QString& relative, int page,
+                                   const QByteArray& expected, const Cancelled& cancelled)
+{
+    if (page < 0 || (page > 0 && expected.isEmpty()))
+        fail(ErrorCode::InvalidArgument, "Select the first page before opening another page");
+    const auto source = [&] {
+        const auto chain = selected(root, relative, false, cancelled);
+        qint64 budget = mediaFileLimit;
+        return readBytes(chain.last(), expected, cancelled, budget, mediaFileLimit).value();
+    }();
+    checkpoint(cancelled);
+    auto preview = renderMedia(source.bytes, page, cancelled);
+    preview.sha256 = source.sha;
+    checkpoint(cancelled);
+    return preview;
 }
 } // namespace files

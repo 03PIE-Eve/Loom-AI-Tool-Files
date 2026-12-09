@@ -1,7 +1,11 @@
 #include "files.hpp"
+#include <QBuffer>
+#include <QColorSpace>
+#include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
+#include <QImage>
 #include <QTemporaryDir>
 #include <array>
 #include <cstring>
@@ -280,12 +284,99 @@ void reviewTest()
     rejected([&] { capture(root, "chapter/.git", active); }, pr::ErrorCode::InvalidArgument);
     rejected([&] { compare(before, after, [] { return true; }); }, pr::ErrorCode::OperationCancelled);
 }
+
+QByteArray imageBytes(const QImage& image, const char* format)
+{
+    QByteArray source;
+    QBuffer buffer(&source);
+    CHECK(buffer.open(QIODevice::WriteOnly) && image.save(&buffer, format, 100));
+    return source;
+}
+
+void mediaTest()
+{
+    QTemporaryDir temp;
+    CHECK(temp.isValid());
+    const auto base = temp.filePath("workspace");
+    const auto outside = temp.filePath("outside");
+    CHECK(QDir().mkdir(base) && QDir().mkdir(outside));
+    const auto root = identify(base, active);
+    QImage image(30, 20, QImage::Format_RGBA8888);
+    const QColor color(220, 45, 70);
+    image.fill(color);
+    const auto sourcePath = base + "/picture";
+    const auto firstPng = imageBytes(image, "png");
+    for (const auto* format : {"png", "jpeg", "bmp", "webp"}) {
+        const auto bytes = imageBytes(image, format);
+        write(sourcePath, bytes);
+        const auto preview = previewMedia(root, "picture", 0, {}, active);
+        CHECK(preview.page == 0 && preview.pageCount == 1 && preview.mediaType == QString("image/") + format);
+        CHECK(preview.sha256 == QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex());
+        const auto raster = QImage::fromData(preview.png, "png");
+        CHECK(raster.size() == image.size());
+        const auto sample = raster.pixelColor(15, 10);
+        CHECK(sample.red() > 215 && sample.red() < 225 && sample.green() > 40 && sample.green() < 50 &&
+              sample.blue() > 65 && sample.blue() < 75 && sample.alpha() == 255);
+    }
+    const auto gif = QByteArray::fromBase64("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7");
+    write(sourcePath, gif);
+    const auto firstFrame = previewMedia(root, "picture", 0, {}, active);
+    CHECK(firstFrame.mediaType == "image/gif" && firstFrame.pageCount == 1);
+    CHECK(QImage::fromData(firstFrame.png, "png").size() == QSize(1, 1));
+    rejected([&] { previewMedia(root, "picture", 0, QByteArray(64, 'a'), active); }, ErrorCode::ConfigConflict);
+    rejected([&] { previewMedia(root, "picture", -1, {}, active); }, ErrorCode::InvalidArgument);
+    rejected([&] { previewMedia(root, "picture", 1, {}, active); }, ErrorCode::InvalidArgument);
+    rejected([&] { previewMedia(root, "picture", 1, firstFrame.sha256, active); }, ErrorCode::InvalidArgument);
+
+    QImage wide(2400, 900, QImage::Format_RGBA8888);
+    wide.fill(QColor(130, 180, 70, 144));
+    wide.setText("Comment", "private decoder metadata");
+    wide.setColorSpace(QColorSpace::DisplayP3);
+    const auto converted = wide.convertedToColorSpace(QColorSpace::SRgb).pixelColor(0, 0);
+    write(sourcePath, imageBytes(wide, "png"));
+    const auto normalized = QImage::fromData(previewMedia(root, "picture", 0, {}, active).png, "png");
+    CHECK(normalized.size() == QSize(maxWorkspaceMediaDimension, 600) && normalized.textKeys().isEmpty());
+    const auto sample = normalized.pixelColor(10, 10);
+    CHECK(std::abs(sample.red() - converted.red()) <= 3 && std::abs(sample.green() - converted.green()) <= 3 &&
+          std::abs(sample.blue() - converted.blue()) <= 3 && sample.alpha() == 144);
+
+    write(sourcePath, firstPng.left(15));
+    rejected([&] { previewMedia(root, "picture", 0, {}, active); }, ErrorCode::InvalidArgument);
+    write(sourcePath, "a plain text file with no supported image format");
+    rejected([&] { previewMedia(root, "picture", 0, {}, active); }, ErrorCode::InvalidArgument);
+    auto oversizedHeader = imageBytes(image, "bmp");
+    oversizedHeader.replace(18, 8, QByteArray::fromHex("0020000000200000"));
+    write(sourcePath, oversizedHeader);
+    rejected([&] { previewMedia(root, "picture", 0, {}, active); }, ErrorCode::InvalidArgument);
+    {
+        QFile oversized(sourcePath);
+        CHECK(oversized.open(QIODevice::WriteOnly) && oversized.resize(16 * 1024 * 1024 + 1));
+    }
+    rejected([&] { previewMedia(root, "picture", 0, {}, active); }, ErrorCode::InvalidArgument);
+    rejected([&] { previewMedia(root, "picture", 0, {}, [] { return true; }); }, ErrorCode::OperationCancelled);
+
+    const auto target = outside + "/secret.png";
+    write(target, firstPng);
+    const auto redirect = base + "/redirect";
+    junction(redirect, outside);
+    rejected([&] { previewMedia(root, "redirect/secret.png", 0, {}, active); });
+    CHECK(RemoveDirectoryW(reinterpret_cast<LPCWSTR>(redirect.utf16())));
+    const auto alias = base + "/hard.png";
+    CHECK(CreateHardLinkW(reinterpret_cast<LPCWSTR>(alias.utf16()), reinterpret_cast<LPCWSTR>(target.utf16()), nullptr));
+    rejected([&] { previewMedia(root, "hard.png", 0, {}, active); }, ErrorCode::InvalidArgument);
+    rejected([&] { previewMedia(root, "../outside/secret.png", 0, {}, active); }, ErrorCode::InvalidArgument);
+    CHECK(QDir().rename(base, base + "-old") && QDir().mkdir(base));
+    write(sourcePath, firstPng);
+    rejected([&] { previewMedia(root, "picture", 0, {}, active); }, ErrorCode::ConfigConflict);
+}
 }
 
 int main(int argc, char** argv)
 {
+    QCoreApplication app(argc, argv);
     try {
         if (argc == 2 && std::string_view(argv[1]) == "review") reviewTest();
+        else if (argc == 2 && std::string_view(argv[1]) == "media") mediaTest();
         else { test(); searchTest(); }
     }
     catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }

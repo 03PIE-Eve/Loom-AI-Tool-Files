@@ -10,7 +10,8 @@ namespace {
 namespace pr = plugin_runtime;
 using namespace loom_ai::ports;
 
-class FileService final : public WorkspaceFilesPort, public WorkspaceSearchPort, public WorkspaceReviewPort {
+class FileService final : public WorkspaceFilesPort, public WorkspaceSearchPort, public WorkspaceReviewPort,
+                          public WorkspaceMediaPort {
 public:
     FileService()
     {
@@ -71,6 +72,15 @@ public:
         return enqueue(cancel, std::move(out),
             [before = std::move(before), after = std::move(after)](const files::Cancelled& stop) {
                 return files::compare(before, after, stop);
+            });
+    }
+
+    Task render(WorkspaceRoot root, QString path, int page, QByteArray expected, pr::CancellationToken cancel,
+                std::shared_ptr<WorkspaceMediaPreview> out) override
+    {
+        return enqueue(cancel, std::move(out),
+            [root = std::move(root), path = std::move(path), page, expected = std::move(expected)](const files::Cancelled& stop) {
+                return files::previewMedia(root, path, page, expected, stop);
             });
     }
 
@@ -163,10 +173,13 @@ plugin_runtime::Task<void> activateFiles(pr::Context root)
         const auto searchable = context.provide<WorkspaceSearchPort>({workspaceSearchKey}, service);
         if (!searchable.hasValue()) return pr::failedTask(searchable.error());
         const auto review = context.provide<WorkspaceReviewPort>({workspaceReviewKey}, service);
-        return review.hasValue() ? effect.value().ready() : pr::failedTask(review.error());
+        if (!review.hasValue()) return pr::failedTask(review.error());
+        const auto media = context.provide<WorkspaceMediaPort>({workspaceMediaKey}, service);
+        return media.hasValue() ? effect.value().ready() : pr::failedTask(media.error());
     }, {}, {pr::ServiceOutput::of<WorkspaceFilesPort>({workspaceFilesKey}),
             pr::ServiceOutput::of<WorkspaceSearchPort>({workspaceSearchKey}),
-            pr::ServiceOutput::of<WorkspaceReviewPort>({workspaceReviewKey})});
+            pr::ServiceOutput::of<WorkspaceReviewPort>({workspaceReviewKey}),
+            pr::ServiceOutput::of<WorkspaceMediaPort>({workspaceMediaKey})});
     const auto child = root.inject(publisher);
     return child.hasValue() ? pr::completedTask() : pr::failedTask(child.error());
 }

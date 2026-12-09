@@ -2,6 +2,7 @@
 #include <loom_ai/workspace_files.hpp>
 #include <loom_ai/workspace_search.hpp>
 #include <loom_ai/workspace_review.hpp>
+#include <loom_ai/workspace_media.hpp>
 #include <functional>
 
 namespace files {
@@ -15,4 +16,6 @@ WorkspaceMatches search(const WorkspaceRoot& root, const QString& relative, cons
 WorkspaceReviewSnapshot capture(const WorkspaceRoot&, const QString& relative, const Cancelled&);
 WorkspaceReviewReport compare(const WorkspaceReviewSnapshot& before, const WorkspaceReviewSnapshot& after,
                               const Cancelled&);
+WorkspaceMediaPreview previewMedia(const WorkspaceRoot&, const QString& relative, int page,
+                                   const QByteArray& expected, const Cancelled&);
 }

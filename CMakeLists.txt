@@ -26,7 +26,7 @@ target_include_directories(loom_ai_files_service PUBLIC src)
 plugin_runtime_add_qt_plugin(loom_ai_tool_files SOURCE src/plugin.cpp MODULE_ID org.loom.ai.tool.files
     PLUGIN_ID loom.ai.tool.files MODULE_VERSION ${PROJECT_VERSION})
 target_link_libraries(loom_ai_tool_files PRIVATE loom_ai_files_service)
-plugin_runtime_add_extension_package(loom_ai_tool_files PACKAGE_JSON package.json README README.md
+plugin_runtime_add_extension_package(loom_ai_tool_files RELEASE PACKAGE_JSON package.json README README.md
     LICENSE "${LOOM_AI_FILES_LICENSE}")
 include(CTest)
 if(BUILD_TESTING)

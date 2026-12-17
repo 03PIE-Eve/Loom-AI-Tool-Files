@@ -1,15 +1,25 @@
 # Loom AI Workspace Files
 
-This optional Windows plugin lists directories and previews UTF-8 text under a root selected in the Loom AI workspace. It supplies the workspace-files service to the LLM page. Preview and attachment requests are reconciled by SHA-256 against the selected file.
+Files provides read-only browsing, search, comparison and preview services for a directory the user selects. The Files plugin owns the browser panel. [UI](https://github.com/03PIE-Eve/Loom-AI-UI) mounts it in the conversation. [Session](https://github.com/03PIE-Eve/Loom-AI-Session) verifies the selected file and the user's permission before attaching content to a request. Previewing a file never sends it to a model.
 
-Version 0.2.0 adds a separate workspace-search service for bounded text searches. Each hit includes a relative path, line number, excerpt and file digest. It continues to publish the original browsing service for earlier LLM releases. A consumer must explicitly request the search service to use it.
+## Supported operations
 
-Version 0.3.0 adds read-only comparisons of a selected workspace's text files at the start and end of a conversation turn. Preview and summary have bounded sizes. The comparison reports incomplete coverage and retains relative paths for unavailable text. The Google Diff Match Patch dependency is linked privately and its license is included in the package.
+- Browse the selected tree, search UTF-8 text, match paths with glob patterns and find line-oriented regular expression matches. Search results carry the source identity needed for navigation.
+- Preview UTF-8 text and Markdown. CSV and TSV open as plain text. Table views, HTML and Office renderers, writing and editing are outside this release.
+- Preview a single image or one PDF page at a time. The service uses Qt image codecs and Windows.Data.Pdf. It checks source digests on subsequent page requests.
+- Compare bounded text snapshots for a turn explicitly selected for review. The report marks incomplete coverage, so a missing entry alone need not imply deletion.
 
-Version 0.4.0 adds a workspace-media service for local previews. PNG, JPEG, BMP, GIF and WebP display a single image using the host's Qt codecs. Windows.Data.Pdf renders one PDF page at a time from verified in-memory bytes. Files can be up to 16 MiB and PDFs can contain up to 1,000 pages. Each preview returns a PNG with a longest edge of at most 1,600 pixels and the SHA-256 of the source. Opening later pages requires the digest returned by the first preview.
+See the [file service](docs/design.md), [browser lifecycle](docs/workspace-browser-design.md) and [PDF renderer](docs/pdf-preview.md).
 
-Version 0.5.0 adds an optional workspace-query service for path globbing and line-oriented regex queries. Glob hits include the verified file's modification time. Regex hits include the original file digest and a zero-based UTF-16 column and length for opening the exact match. Regex accepts one positive include glob and reads ignore rules from the selected subtree. Glob includes hidden files and prunes version-control metadata. Both queries respect traversal and result budgets.
+## Build and test
 
-Version 0.6.0 supplies the file browser, search and preview panel to Loom AI LLM 0.14 or later. The panel uses the same verified Files services for text, Markdown, image and PDF previews and workspace queries. It sends file selections back to the conversation for attachment approval. Earlier LLM versions can continue browsing through the previous service interfaces.
+This revision targets Loom 1.1.0 (Workbench contract 7) and requires PluginRuntime 0.4.0 exactly. A contract 8 build for Loom 2.0 requires source adaptation and a fresh build. See [CMakeLists.txt](CMakeLists.txt) for the dependency checks.
 
-Build with the installed PluginRuntime 0.3.0 SDK, Qt 5.15.2 Widgets, LoomAiContracts 1.18, the Windows SDK with C++/WinRT headers and a complete stable Rust MSVC toolchain. The preset builds the locked matching library statically into Files. Use the matching MSVC x64 environment and the `msvc-release` configure, build and test presets. The package target is `loom_ai_tool_files_package`.
+Use MSVC x64, Qt 5.15.2 Widgets, a Windows SDK with C++/WinRT and the stable Rust MSVC toolchain. Set `PLUGIN_RUNTIME_WORKBENCH_SDK`, `PLUGIN_RUNTIME_QT5152_ROOT` and `LOOM_AI_CONTRACTS` to the installed prefixes. Use LoomAiContracts 2.10.0 to reproduce the eight-plugin release. Files requests a compatible 2.x package starting at 2.0.
+
+```powershell
+cmake --preset msvc-release
+cmake --build --preset msvc-release
+ctest --preset msvc-release
+cmake --build --preset msvc-release --target loom_ai_tool_files_package
+```

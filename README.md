@@ -13,7 +13,7 @@ See the [file service](docs/design.md), [browser lifecycle](docs/workspace-brows
 
 ## Build and test
 
-Build against Workbench SDK 2.1.0 (contract 8), PluginRuntime 0.5.0 and LoomAiContracts 3.0.0 exactly. Restart the workbench to activate an update. See [CMakeLists.txt](CMakeLists.txt) for the dependency checks.
+Build against Workbench SDK 2.1.0 (contract 8), PluginRuntime 0.5.0 and LoomAiContracts 3.1.0 exactly. Restart the workbench to activate an update. See [CMakeLists.txt](CMakeLists.txt) for the dependency checks.
 
 Use MSVC x64, Qt 5.15.2 Widgets, a Windows SDK with C++/WinRT and the stable Rust MSVC toolchain. Set `PLUGIN_RUNTIME_WORKBENCH_SDK`, `PLUGIN_RUNTIME_QT5152_ROOT` and `LOOM_AI_CONTRACTS` to the installed prefixes.
 

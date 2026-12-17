@@ -13,9 +13,9 @@ See the [file service](docs/design.md), [browser lifecycle](docs/workspace-brows
 
 ## Build and test
 
-This revision targets Loom 1.1.0 (Workbench contract 7) and requires PluginRuntime 0.4.0 exactly. A contract 8 build for Loom 2.0 requires source adaptation and a fresh build. See [CMakeLists.txt](CMakeLists.txt) for the dependency checks.
+Build against Workbench SDK 2.1.0 (contract 8), PluginRuntime 0.5.0 and LoomAiContracts 3.0.0 exactly. Restart the workbench to activate an update. See [CMakeLists.txt](CMakeLists.txt) for the dependency checks.
 
-Use MSVC x64, Qt 5.15.2 Widgets, a Windows SDK with C++/WinRT and the stable Rust MSVC toolchain. Set `PLUGIN_RUNTIME_WORKBENCH_SDK`, `PLUGIN_RUNTIME_QT5152_ROOT` and `LOOM_AI_CONTRACTS` to the installed prefixes. Use LoomAiContracts 2.10.0 to reproduce the eight-plugin release. Files requests a compatible 2.x package starting at 2.0.
+Use MSVC x64, Qt 5.15.2 Widgets, a Windows SDK with C++/WinRT and the stable Rust MSVC toolchain. Set `PLUGIN_RUNTIME_WORKBENCH_SDK`, `PLUGIN_RUNTIME_QT5152_ROOT` and `LOOM_AI_CONTRACTS` to the installed prefixes.
 
 ```powershell
 cmake --preset msvc-release
@@ -23,3 +23,5 @@ cmake --build --preset msvc-release
 ctest --preset msvc-release
 cmake --build --preset msvc-release --target loom_ai_tool_files_package
 ```
+
+Run the [installed panel tests](https://github.com/03PIE-Eve/Loom-AI-LLM/tree/main/tests/integration/start) with `LOOM_AI_TEST_FILE_PANEL=ON`. Add `LOOM_AI_TEST_PREVIOUS_PACKAGES` for the cross-process upgrade and restore checks. No LLM build tree is required to build Files.

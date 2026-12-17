@@ -1,10 +1,10 @@
 cmake_minimum_required(VERSION 3.21)
-project(LoomAiWorkspaceFiles VERSION 0.7.0 LANGUAGES CXX)
+project(LoomAiWorkspaceFiles VERSION 0.8.0 LANGUAGES CXX)
 if(MSVC AND PLUGIN_RUNTIME_MSVC_SHOWINCLUDES_PREFIX)
     set(CMAKE_CL_SHOWINCLUDES_PREFIX "${PLUGIN_RUNTIME_MSVC_SHOWINCLUDES_PREFIX}")
 endif()
-find_package(PluginRuntime 0.4.0 EXACT CONFIG REQUIRED COMPONENTS QtPluginSdk)
-find_package(LoomAiContracts 2.0 REQUIRED CONFIG)
+find_package(PluginRuntime 0.5.0 EXACT CONFIG REQUIRED COMPONENTS QtPluginSdk)
+find_package(LoomAiContracts 3.0.0 EXACT CONFIG REQUIRED)
 find_package(Qt5 5.15.2 EXACT CONFIG REQUIRED COMPONENTS Widgets)
 add_compile_options(/utf-8 /permissive-)
 include(cmake/WorkspaceQueryMatcher.cmake)
@@ -26,7 +26,7 @@ target_include_directories(loom_ai_files_service PUBLIC src)
 plugin_runtime_add_qt_plugin(loom_ai_tool_files SOURCE src/plugin.cpp MODULE_ID org.loom.ai.tool.files
     PLUGIN_ID loom.ai.tool.files MODULE_VERSION ${PROJECT_VERSION})
 target_link_libraries(loom_ai_tool_files PRIVATE loom_ai_files_service)
-plugin_runtime_add_extension_package(loom_ai_tool_files RELEASE PACKAGE_JSON package.json README README.md
+plugin_runtime_add_extension_package(loom_ai_tool_files RELEASE PACKAGE_JSON package.json README README.md CHANGELOG CHANGELOG.md
     LICENSE "${LOOM_AI_FILES_LICENSE}")
 include(CTest)
 if(BUILD_TESTING)

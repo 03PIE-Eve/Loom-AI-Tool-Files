@@ -1,4 +1,8 @@
-﻿#include "service.hpp"
+﻿/** @file service_tests.cpp
+ * @brief 通过真实 Qt 调度器检查文件服务的读取、取消、原生 I/O 排空和重挂。
+ */
+#include "service.hpp"
+#include <loom_ai/workspace_browser.hpp>
 #include <loom_ai/workspace_files.hpp>
 #include <loom_ai/workspace_media.hpp>
 #include <loom_ai/workspace_query.hpp>
@@ -26,11 +30,13 @@ namespace pr = plugin_runtime;
 using namespace loom_ai::ports;
 using Binding = pr::ServiceRef<WorkspaceFilesPort>;
 
+/** @brief 条件不满足时报告故障环节。 */
 void check(bool value, const char* message)
 {
     if (!value) throw std::runtime_error(message);
 }
 
+/** @brief 有界驱动 Qt 事件循环，直至实际状态满足断言。 */
 template<class F> void waitFor(F ready, const char* message)
 {
     QElapsedTimer timer;
@@ -42,15 +48,19 @@ template<class F> void waitFor(F ready, const char* message)
     check(ready(), message);
 }
 
+/** @brief 等待异步读写或生命周期回执。 */
 template<class T> auto resultOf(const pr::Task<T>& task)
 {
     waitFor([&] { return task.isReady(); }, "runtime task did not settle");
     return task.tryResult();
 }
 
+/** @brief 独占一个 Windows 句柄，支持测试提前放行。 */
 struct Handle {
     HANDLE value;
+    /** @brief 释放仍持有的句柄。 */
     ~Handle() { close(); }
+    /** @brief 重复关闭时不触及已释放的资源。 */
     void close()
     {
         if (value && value != INVALID_HANDLE_VALUE) CloseHandle(value);
@@ -58,12 +68,12 @@ struct Handle {
     }
 };
 
-// A batch oplock acknowledges the worker's actual open attempt and holds it until release.
-// This makes both the queue position and the in-flight stop observable without timing assumptions.
+/** @brief 用批处理锁阻塞实际文件访问，避免用固定延时推断队列位置和退役时机。 */
 class ReadGate {
     Handle event_, file_;
     OVERLAPPED request_{};
 public:
+    /** @brief 在独立事件上等待临时文件的批处理锁断开。 */
     explicit ReadGate(const QString& path)
         : event_{CreateEventW(nullptr, TRUE, FALSE, nullptr)},
           file_{CreateFileW(reinterpret_cast<LPCWSTR>(path.utf16()), GENERIC_READ,
@@ -76,13 +86,18 @@ public:
         check(!DeviceIoControl(file_.value, FSCTL_REQUEST_BATCH_OPLOCK, nullptr, 0, nullptr, 0, &returned, &request_)
               && GetLastError() == ERROR_IO_PENDING, "temporary volume did not grant a batch oplock");
     }
+    /** @brief 系统持有请求地址，禁止复制。 */
     ReadGate(const ReadGate&) = delete;
+    /** @brief 禁止覆盖挂起的请求。 */
     ReadGate& operator=(const ReadGate&) = delete;
+    /** @brief 在请求内存失效前收回锁。 */
     ~ReadGate() { release(); }
+    /** @brief 确认工作线程实际抵达原生打开操作。 */
     void awaitReader() const
     {
         waitFor([&] { return WaitForSingleObject(event_.value, 0) == WAIT_OBJECT_0; }, "worker did not reach its open");
     }
+    /** @brief 等待系统结算未完成的请求，然后释放文件。 */
     void release()
     {
         if (!file_.value) return;
@@ -93,12 +108,14 @@ public:
     }
 };
 
+/** @brief 等待文件插件子实例发布实际服务。 */
 Binding findFiles(pr::Kernel& kernel)
 {
     waitFor([&] { return kernel.services().find<WorkspaceFilesPort>({workspaceFilesKey}).hasValue(); }, "files service not published");
     return kernel.services().find<WorkspaceFilesPort>({workspaceFilesKey}).value();
 }
 
+/** @brief 选定身份后校验列举、源字节与摘要一致。 */
 WorkspaceRoot exercise(const Binding& ref, const QString& path, const QByteArray& bytes)
 {
     auto root = std::make_shared<WorkspaceRoot>();
@@ -115,6 +132,7 @@ WorkspaceRoot exercise(const Binding& ref, const QString& path, const QByteArray
     return *root;
 }
 
+/** @brief 逐一检查六个端口及退役与重新激活的边界。 */
 void scenario()
 {
     QTemporaryDir folder;
@@ -132,6 +150,7 @@ void scenario()
     check(resultOf(instance.whenActiveAfter())->hasValue(), "files plugin did not activate");
     const auto binding = findFiles(kernel);
     const auto root = exercise(binding, folder.path(), bytes);
+    const auto browser = kernel.services().find<WorkspaceBrowserPort>({workspaceBrowserKey}).value();
     const auto review = kernel.services().find<WorkspaceReviewPort>({workspaceReviewKey}).value();
     const auto checkpoint = std::make_shared<WorkspaceReviewSnapshot>();
     check(resultOf(review.invoke([&](auto& port) { return port.capture(root, {}, {}, checkpoint); }))->hasValue(),
@@ -218,9 +237,12 @@ void scenario()
         waitFor([&] { return !kernel.services().find<WorkspaceFilesPort>({workspaceFilesKey}).hasValue(); }, "retiring service still available");
         check(!kernel.services().find<WorkspaceMediaPort>({workspaceMediaKey}).hasValue(), "retiring media service still available");
         check(!kernel.services().find<WorkspaceQueryPort>({workspaceQueryKey}).hasValue(), "retiring query service still available");
+        check(!kernel.services().find<WorkspaceSearchPort>({workspaceSearchKey}).hasValue(), "retiring search still available");
+        check(!kernel.services().find<WorkspaceReviewPort>({workspaceReviewKey}).hasValue(), "retiring review still available");
+        check(!kernel.services().find<WorkspaceBrowserPort>({workspaceBrowserKey}).hasValue(), "retiring panel still available");
         check(!stopped.isReady() && !inFlight.isReady(), "retirement passed outstanding native IO");
         gate.release();
-        check(resultOf(stopped)->hasValue(), "plugin did not drain");
+        check(resultOf(stopped)->value().quiescent, "plugin did not drain");
         check(inFlight.isReady() && queued.isReady(), "stop completed before request settlement");
         const auto activeResult = resultOf(inFlight);
         const auto queuedResult = resultOf(queued);
@@ -234,13 +256,17 @@ void scenario()
     check(!resultOf(read())->hasValue(), "old binding acquired the replacement");
     check(!resultOf(render({}, {}, changedOutput))->hasValue(), "old media binding acquired the replacement");
     check(!resultOf(query(glob, {}))->hasValue(), "old query binding acquired the replacement");
+    check(!search.withService([](WorkspaceSearchPort&) {}).hasValue(), "old search acquired the replacement");
+    check(!review.withService([](WorkspaceReviewPort&) {}).hasValue(), "old review acquired the replacement");
+    check(!browser.withService([](WorkspaceBrowserPort&) {}).hasValue(), "old panel acquired the replacement");
     check(QFile::remove(imagePath), "cannot remove image fixture");
     check(exercise(next, folder.path(), bytes).identity == root.identity, "restarted plugin lost on-disk root identity");
-    check(resultOf(replacement.stop())->hasValue(), "second plugin stop failed");
+    check(resultOf(replacement.stop())->value().quiescent, "second plugin stop failed");
     const auto closed = resultOf(kernel.close());
     check(closed->hasValue() && closed->value().quiescent, "kernel has outstanding work");
 }
 }
+/** @brief 在主线程运行并报告首个未满足的约束。 */
 int main(int argc, char** argv)
 {
     QCoreApplication app(argc, argv);

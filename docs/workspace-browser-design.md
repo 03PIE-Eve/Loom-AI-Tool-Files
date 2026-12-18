@@ -10,4 +10,4 @@ Files 通过 `WorkspaceBrowserPort` 提供目录树、内容检索和预览控�
 
 按[本仓构建步骤](../README.md#build-and-test)验证服务和面板。联装时检查预览、检索和选取。更换根目录后必须拒绝旧结果，停用 Files 后要销毁面板并保留会话。确认只有经用户选择和批准的附件进入请求。
 
-[Files 0.6 验收原始记录](https://github.com/03PIE-Eve/Loom-AI-Tool-Files/blob/7aba468dfa6ed3ec089cbaca9bccb7efb88dd869/docs/workspace-browser-design.md#files-06-验收)对应拆分前的测试夹具。当前由[开始页安装测试](https://github.com/03PIE-Eve/Loom-AI-LLM/tree/main/tests/integration/start)使用两批独立构建的契约 8 包验证。`start.file_panel` 覆盖面板归属、预览和单独授权。`start.file_reattach` 连续挂卸 200 次再核对发送次数。`start.files_upgrade` 核对审阅后变更被拒绝、重启生效、卸载、重新安装原包及历史保留。
+[Files 0.6 验收原始记录](https://github.com/03PIE-Eve/Loom-AI-Tool-Files/blob/7aba468dfa6ed3ec089cbaca9bccb7efb88dd869/docs/workspace-browser-design.md#files-06-验收)对应拆分前的测试夹具。联装时由[开始页安装测试](https://github.com/03PIE-Eve/Loom-AI-LLM/tree/main/tests/integration/start)使用两批独立构建的契约 9 包验证，不能将契约 8 发行件作为同契约升级的前一版本。`start.file_panel` 覆盖面板归属、预览和单独授权。`start.file_reattach` 连续挂卸 200 次再核对发送次数。`start.files_upgrade` 核对审阅后变更被拒绝、重启生效、卸载、重新安装原包及历史保留。

@@ -17,7 +17,7 @@ add_dependencies(loom_ai_query_rust loom_ai_query_rust_build)
 add_library(loom_ai_query_matcher STATIC src/query_matcher.cpp)
 target_include_directories(loom_ai_query_matcher PUBLIC src)
 target_link_libraries(loom_ai_query_matcher PUBLIC LoomAi::Contracts
-    PRIVATE loom_ai_query_rust kernel32 ntdll userenv ws2_32 dbghelp)
+    PRIVATE loom_ai_query_rust kernel32 ntdll userenv ws2_32 dbghelp synchronization)
 
 set(query_notices "${query_crate}/THIRD-PARTY-LICENSES.txt")
 set(diff_license "${CMAKE_CURRENT_SOURCE_DIR}/third_party/diff-match-patch/LICENSE")

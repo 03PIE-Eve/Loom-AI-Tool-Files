@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(LoomAiWorkspaceFiles VERSION 0.10.0 LANGUAGES CXX)
+project(LoomAiWorkspaceFiles VERSION 0.10.1 LANGUAGES CXX)
 if(MSVC AND PLUGIN_RUNTIME_MSVC_SHOWINCLUDES_PREFIX)
     set(CMAKE_CL_SHOWINCLUDES_PREFIX "${PLUGIN_RUNTIME_MSVC_SHOWINCLUDES_PREFIX}")
 endif()
@@ -31,4 +31,10 @@ plugin_runtime_add_extension_package(loom_ai_tool_files RELEASE PACKAGE_JSON pac
 include(CTest)
 if(BUILD_TESTING)
     add_subdirectory(tests)
+endif()
+
+# 仅在隔离验收目录构建换版对照，不进入发行包。
+option(LOOM_UPDATE_TESTS "Build Windows replacement fixtures" OFF)
+if(BUILD_TESTING AND LOOM_UPDATE_TESTS)
+    add_subdirectory(tests/hot_update EXCLUDE_FROM_ALL)
 endif()

@@ -145,7 +145,7 @@ void scenario()
     }
     auto scheduler = std::make_shared<pr::qt::QtScheduler>();
     pr::Kernel kernel(scheduler);
-    auto runtime = kernel.registerPlugin("files-test", activateFiles).value();
+    auto runtime = kernel.registerPlugin("files-test", activateFiles, {}, fileOutputs()).value();
     auto instance = kernel.mount(runtime).value();
     check(resultOf(instance.whenActiveAfter())->hasValue(), "files plugin did not activate");
     const auto binding = findFiles(kernel);

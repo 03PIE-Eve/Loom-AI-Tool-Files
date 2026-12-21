@@ -32,3 +32,9 @@ include(CTest)
 if(BUILD_TESTING)
     add_subdirectory(tests)
 endif()
+
+# 仅在隔离验收目录构建换版对照，不进入发行包。
+option(LOOM_UPDATE_TESTS "Build Windows replacement fixtures" OFF)
+if(BUILD_TESTING AND LOOM_UPDATE_TESTS)
+    add_subdirectory(tests/hot_update EXCLUDE_FROM_ALL)
+endif()

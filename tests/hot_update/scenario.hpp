@@ -25,7 +25,6 @@ inline constexpr bool transfersState = false;
 
 using Primary = ai::WorkspaceFilesPort;
 inline const ServiceKey primaryKey{ai::workspaceFilesKey};
-inline const QStringList companions{"session", "harness", "ui"};
 
 /** @brief 仅让 Session 进入可用状态。文件测试不允许调用模型。 */
 struct Offline final : ai::GatewayPort {

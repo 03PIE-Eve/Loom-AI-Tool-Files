@@ -5,6 +5,7 @@
     Version = '0.10.1'
     Manifest = $true
     ContractsVariable = 'LOOM_AI_CONTRACTS'
+    Waiting = @('harness')
     Samples = @(
         @{
             Name = 'old'

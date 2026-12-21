@@ -13,7 +13,7 @@ See the [file service](docs/design.md), [browser lifecycle](docs/workspace-brows
 
 ## Build and test
 
-Build against Workbench SDK 2.2.0 (contract 9), PluginRuntime 1.0.0 and LoomAiContracts 3.2.0 exactly. Restart the workbench to activate an update. Use 0.10.0 with the contract 9 suite. For Loom 2.1.0, keep 0.9.0 and its contract 8 peers. See [CMakeLists.txt](CMakeLists.txt) for the dependency checks.
+Build against Workbench SDK 2.2.0 (contract 9), PluginRuntime 1.0.0 and LoomAiContracts 3.2.0 exactly. Use 0.10.1 with Loom 2.2.8 and contract 9. Restart once when upgrading a loaded 0.10.0. Subsequent compatible updates wait for active reads, retire the old panel and reconnect subscribers in the same process. The host decides eligibility at review time. For Loom 2.1.0, keep 0.9.0 and its contract 8 peers. See [CMakeLists.txt](CMakeLists.txt) for the dependency checks.
 
 Use MSVC x64, Qt 5.15.2 Widgets, a Windows SDK with C++/WinRT and the stable Rust MSVC toolchain (1.94.1 or newer). Set `PLUGIN_RUNTIME_WORKBENCH_SDK`, `PLUGIN_RUNTIME_QT5152_ROOT` and `LOOM_AI_CONTRACTS` to the installed prefixes.
 

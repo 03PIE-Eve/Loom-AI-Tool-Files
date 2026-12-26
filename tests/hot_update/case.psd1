@@ -2,11 +2,18 @@
 @{
     Module = 'org.loom.ai.tool.files'
     Asset = 'loom_ai_tool_files.pluginpkg'
-    Version = '0.10.1'
+    Version = '0.10.2'
     Manifest = $true
     ContractsVariable = 'LOOM_AI_CONTRACTS'
     Waiting = @('harness')
     Samples = @(
+        @{
+            Name = 'first'
+            Repository = 'Loom-AI-Tool-Files'
+            Version = '0.10.1'
+            Asset = 'loom_ai_tool_files.pluginpkg'
+            Sha256 = '0c92d8011bf61575c39b4857adc23ea10c02cf988aac1a621cac67ce546917e0'
+        },
         @{
             Name = 'old'
             Repository = 'Loom-AI-Tool-Files'
@@ -31,9 +38,9 @@
         @{
             Name = 'ui'
             Repository = 'Loom-AI-UI'
-            Version = '0.14.3'
+            Version = '0.14.4'
             Asset = 'loom_ai_ui.pluginpkg'
-            Sha256 = '752d68b3a23aa6b492ec0d3919cd89f8bb5459c414713b4e3a9ac009eac1bbb1'
+            Sha256 = '2324e5a581ba422e492ed267e38d92ca65578956116f8f2f3146984e827c3c1f'
         }
     )
 }

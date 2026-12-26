@@ -2,7 +2,7 @@
  * @brief 在临时工作区验证六个文件端口、面板所有权和正式插件的工具连接。
  */
 #pragma once
-#include <loom_ai/gateway.hpp>
+#include <loom_ai/session.hpp>
 #include <loom_ai/workspace_browser.hpp>
 #include <loom_ai/workspace_media.hpp>
 #include <loom_ai/workspace_review.hpp>
@@ -19,23 +19,38 @@ namespace pilot {
 namespace ai = loom_ai::ports;
 inline constexpr auto moduleId = "org.loom.ai.tool.files";
 inline constexpr auto pluginId = "loom.ai.tool.files";
-inline constexpr auto oldVersion = "0.10.0", firstVersion = "0.10.1", nextVersion = "0.10.2", failedVersion = "0.10.3";
+inline constexpr auto oldVersion = "0.10.0", firstVersion = "0.10.1", nextVersion = "0.10.2";
+inline constexpr FailureVersions failures{"0.10.3"};
 inline constexpr auto oldPolicy = "restartOnly";
 inline constexpr bool transfersState = false;
 
 using Primary = ai::WorkspaceFilesPort;
 inline const ServiceKey primaryKey{ai::workspaceFilesKey};
 
-/** @brief 仅让 Session 进入可用状态。文件测试不允许调用模型。 */
+/** @brief 仅在内存中接收 Session 核验过的合成文件，不连接模型。 */
 struct Offline final : ai::GatewayPort {
-    /** @brief 不提供任何模型和凭据。 */
-    ai::ModelRoute current() const override { return {}; }
-    /** @brief 意外推理立即使本轮失败。 */
-    Task<ai::GatewayReply> generate(ai::GatewayRequest, std::function<void(QString)>) override
-    { throw std::runtime_error("unexpected inference"); }
-    /** @brief 文件访问不依赖计量。 */
+    int calls = 0;
+    QByteArray content;
+    /** @brief 提供固定的测试端点和路由代次。 */
+    ai::ModelRoute current() const override { return {"fixture", "http://127.0.0.1:8000/v1/chat/completions", false, false, 1}; }
+    /** @brief 只接受本轮审批的单一文件，记录实际送达的内容。 */
+    Task<ai::GatewayReply> generate(ai::GatewayRequest request, std::function<void(QString)>) override
+    {
+        CHECK(!request.summary && request.materials.size() == 1);
+        CHECK(request.materials.front().name == "notes.md");
+        content = request.materials.front().text.toUtf8();
+        ++calls;
+        Promise<ai::GatewayReply> reply;
+        reply.resolve(ai::GatewayReply{"received", 12, 1});
+        return reply.task();
+    }
+    /** @brief 测试文件始终在输入预算内。 */
     Task<ai::TokenBudget> measure(ai::GatewayRequest) override
-    { throw std::runtime_error("unexpected measurement"); }
+    {
+        Promise<ai::TokenBudget> budget;
+        budget.resolve(ai::TokenBudget{100, 4096});
+        return budget.task();
+    }
 };
 
 /** @brief 保留的面板属于订阅周期，禁止持有文件插件对象跨过卸载边界。 */
@@ -43,13 +58,15 @@ struct Scenario {
     std::shared_ptr<std::unique_ptr<ai::WorkspaceBrowserPanel>> panel =
         std::make_shared<std::unique_ptr<ai::WorkspaceBrowserPanel>>();
     QStringList generations;
+    std::shared_ptr<Offline> gateway = std::make_shared<Offline>();
+    QByteArray priorDigest;
 
     /** @brief 只在正式消费者组提供内存网关。 */
     void prepare(Kernel& kernel, bool integrated)
     {
         if (!integrated) return;
-        mount(kernel, "test.files.offline", [](Context ctx) {
-            ctx.provide<ai::GatewayPort>(ai::gatewayKey, std::make_shared<Offline>()).value();
+        mount(kernel, "test.files.offline", [value = gateway](Context ctx) {
+            ctx.provide<ai::GatewayPort>(ai::gatewayKey, value).value();
             return completedTask();
         }, {ServiceOutput::of<ai::GatewayPort>(ai::gatewayKey)});
     }
@@ -126,6 +143,40 @@ struct Scenario {
         generations += fresh;
     }
 
+    /** @brief 通过正式 Session 复读已授权文件，过期摘要不得触达网关。 */
+    void verifyApproval(Kernel& kernel, const ai::WorkspaceRoot& root, const ai::WorkspaceText& text, const char* phase)
+    {
+        using namespace ai;
+        const auto session = kernel.services().find<SessionPort>(sessionKey).value();
+        SessionSnapshot view;
+        std::unique_ptr<SessionSubscription> observer;
+        session.withService([&](auto& port) {
+            observer = port.subscribe([&](const auto& state) { view = state; });
+        }).value();
+        CHECK(observer);
+        const auto name = QStringLiteral("files-") + phase;
+        const auto command = [&](SessionCommand input) {
+            completed(session.invoke([&](auto& port) { return port.command(input); }));
+        };
+        command({SessionAction::CreateWorkspace, {}, name});
+        const auto id = view.selectedWorkspaceId;
+        CHECK(!id.isEmpty());
+        command({SessionAction::SetWorkspaceRoot, id, root.path});
+        const auto route = gateway->current();
+        SubmitIntent request{{}, name, "Read notes", route, id};
+        request.file = SessionFile{id, root.identity, "notes.md",
+                                   priorDigest.isEmpty() ? QByteArray(64, '0') : priorDigest, route.endpoint, route.model};
+        const auto submit = [&] { return session.invoke([&](auto& port) { return port.submit(request); }); };
+        const int before = gateway->calls;
+        CHECK(!settled(submit())->hasValue() && gateway->calls == before);
+        request.file->digest = text.sha256;
+        completed(submit());
+        until([&] { return !view.busy && !view.turns.isEmpty(); }, "approved file did not settle");
+        CHECK(gateway->calls == before + 1 && gateway->content == text.utf8 && view.turns.last().answer == "received");
+        priorDigest = text.sha256;
+        std::cout << "UPDATE fileApproval=" << phase << " staleRejected=1 delivered=1" << std::endl;
+    }
+
     /** @brief 每个阶段重新创建工作区，使用该代服务完成目录识别、检索、校验读取、快照和缩略图。 */
     void verify(Kernel& kernel, const char* phase, bool integrated)
     {
@@ -165,7 +216,10 @@ struct Scenario {
         completed(kernel.services().find<WorkspaceMediaPort>({workspaceMediaKey}).value().invoke(
             [&](auto& port) { return port.render(*root, "image.png", 0, {}, {}, preview); }));
         CHECK(!preview->png.isEmpty() && preview->pageCount == 1);
-        if (integrated) verifyTools(kernel);
+        if (integrated) {
+            verifyTools(kernel);
+            verifyApproval(kernel, *root, *text, phase);
+        }
         std::cout << "UPDATE files=" << phase << " ports=6 tools=" << (integrated ? 4 : 0) << std::endl;
     }
 };
